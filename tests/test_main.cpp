@@ -712,8 +712,11 @@ void TestPostLogonAppsScriptBuilder() {
     EXPECT_TRUE(defaultScript.find(L"IsNullOrWhiteSpace($pkg.InstallLocation)") != std::wstring::npos);
     EXPECT_TRUE(defaultScript.find(L"} finally {") != std::wstring::npos);
     EXPECT_TRUE(defaultScript.find(L"PostLogonAttemptVer") != std::wstring::npos);
-    EXPECT_TRUE(defaultScript.find(L"/trustlevel:0x20000") != std::wstring::npos);
-    EXPECT_TRUE(defaultScript.find(L"explorer.exe") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"$td.Principal.RunLevel = 0") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"Winlogon") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"Test-IsShellPackage") != std::wstring::npos);
+    // Must NEVER use restricted SAFER runas or fall back to elevated Start-Process explorer.exe
+    EXPECT_TRUE(defaultScript.find(L"/trustlevel:0x20000") == std::wstring::npos);
 
     // 2. Exclude-only /RESETAPPS=-*Xbox* MUST keep $doReset = $false (never wipe every other app!)
     const std::wstring excludeOnlyScript = PostLogonAppsMutator::BuildPostLogonScript(

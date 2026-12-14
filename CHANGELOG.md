@@ -3,6 +3,15 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.8] - 2026-12-14
+
+### Security
+- **Eliminated Elevated Desktop Shell Fallback (Medium / CWE-250)**: Removed `runas /trustlevel:0x20000` (restricted SAFER token) and the elevated `Start-Process explorer.exe` fallback from `postlogon.ps1`. When an admin user's desktop needs relaunching, `postlogon.ps1` now registers and runs an ephemeral `TASK_RUNLEVEL_LUA` (`RunLevel = 0`, `TASK_LOGON_INTERACTIVE_TOKEN`) task to produce a genuine non-elevated Medium-IL `explorer.exe`, deleting the task immediately in a `finally` block. If that fails, it logs a warning and stops without ever launching an elevated desktop.
+
+### Fixed
+- **Kiosk / Custom Shell / RemoteApp / Fast-Run Guards (Low)**: Only relaunches `explorer.exe` when `HKLM\...\Winlogon\Shell` (and any `HKCU` override) is `explorer.exe`, the session is not RemoteApp (`rdpinit`), and either `explorer.exe` was running at script start or at least 8 seconds of UWP registrations ran without Explorer present.
+- **Deferred Shell Package Registration (Nit)**: Re-registers shell packages (`MicrosoftWindows.Client.*`, `ShellExperienceHost`, `StartMenuExperienceHost`, `FileExplorer`) last and logs each one so timing is clear in `WinSidShift_PostLogon.log`.
+
 ## [0.5.7] - 2026-12-14
 
 ### Fixed
