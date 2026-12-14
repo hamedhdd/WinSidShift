@@ -269,8 +269,15 @@ void TestIsolatedRegistryMutator() {
 
     const std::wstring oldChild = oldSid->ToString() + L"-1005";
     const std::wstring newChild = newSid->ToString() + L"-1005";
+
+    // Case 1: Clearly stale ProfileList collision (colliding target is C:\Users\TEMP) -> cleaned up with 0 errors
+    HKEY rawProfList = nullptr;
+    EXPECT_TRUE(::RegCreateKeyExW(rootGuard.get(), L"ProfileList", 0, nullptr, 0,
+                                  KEY_ALL_ACCESS, nullptr, &rawProfList, nullptr) == ERROR_SUCCESS);
+    UniqueRegKey profListGuard(rawProfList);
+
     HKEY rawChild = nullptr;
-    EXPECT_TRUE(::RegCreateKeyExW(rootGuard.get(), oldChild.c_str(), 0, nullptr, 0,
+    EXPECT_TRUE(::RegCreateKeyExW(profListGuard.get(), oldChild.c_str(), 0, nullptr, 0,
                                   KEY_ALL_ACCESS, nullptr, &rawChild, nullptr) == ERROR_SUCCESS);
     const std::wstring realPath = L"C:\\Users\\RealUser";
     EXPECT_TRUE(::RegSetValueExW(rawChild, L"ProfileImagePath", 0, REG_SZ,
@@ -278,16 +285,15 @@ void TestIsolatedRegistryMutator() {
                                  static_cast<DWORD>((realPath.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
     ::RegCloseKey(rawChild);
 
-    // Pre-create a stale colliding target key (simulating ProfileList collision on /REVERT where
-    // Windows 11 RegRenameKey would otherwise fail with ERROR_ACCESS_DENIED = 5!)
     HKEY rawCollide = nullptr;
-    EXPECT_TRUE(::RegCreateKeyExW(rootGuard.get(), newChild.c_str(), 0, nullptr, 0,
+    EXPECT_TRUE(::RegCreateKeyExW(profListGuard.get(), newChild.c_str(), 0, nullptr, 0,
                                   KEY_ALL_ACCESS, nullptr, &rawCollide, nullptr) == ERROR_SUCCESS);
     const std::wstring stalePath = L"C:\\Users\\TEMP";
     EXPECT_TRUE(::RegSetValueExW(rawCollide, L"ProfileImagePath", 0, REG_SZ,
                                  reinterpret_cast<const BYTE*>(stalePath.c_str()),
                                  static_cast<DWORD>((stalePath.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
     ::RegCloseKey(rawCollide);
+    profListGuard.reset();
     rootGuard.reset();
 
     ConsoleFileLogger logger(L"", false);
@@ -307,9 +313,9 @@ void TestIsolatedRegistryMutator() {
     EXPECT_TRUE(liveCtx.stats.registryKeysRenamed == 1);
     EXPECT_TRUE(liveCtx.stats.errorsEncountered == 0);
 
-    // Verify renamed subkey exists AND contains the real ProfileImagePath (stale TEMP was replaced)
+    // Verify stale TEMP ProfileList collision was replaced cleanly and no .WinSidShift-bak remains
     HKEY verifyChild = nullptr;
-    const std::wstring expectedChild = testRoot + L"\\" + newChild;
+    const std::wstring expectedChild = testRoot + L"\\ProfileList\\" + newChild;
     EXPECT_TRUE(::RegOpenKeyExW(HKEY_CURRENT_USER, expectedChild.c_str(), 0, KEY_READ, &verifyChild) == ERROR_SUCCESS);
     if (verifyChild != nullptr) {
         wchar_t valBuf[128]{};
@@ -319,11 +325,54 @@ void TestIsolatedRegistryMutator() {
         EXPECT_TRUE(std::wstring(valBuf) == realPath);
         ::RegCloseKey(verifyChild);
     }
-    // Verify old subkey is gone
-    HKEY verifyOld = nullptr;
-    EXPECT_TRUE(::RegOpenKeyExW(HKEY_CURRENT_USER, (testRoot + L"\\" + oldChild).c_str(), 0, KEY_READ, &verifyOld) != ERROR_SUCCESS);
-    if (verifyOld != nullptr) {
-        ::RegCloseKey(verifyOld);
+    HKEY verifyStaleBak = nullptr;
+    EXPECT_TRUE(::RegOpenKeyExW(HKEY_CURRENT_USER, (expectedChild + L".WinSidShift-bak").c_str(), 0, KEY_READ, &verifyStaleBak) != ERROR_SUCCESS);
+    if (verifyStaleBak != nullptr) ::RegCloseKey(verifyStaleBak);
+
+    // Case 2: Non-stale real-data collision MUST NEVER delete the colliding key — must preserve at .WinSidShift-bak & count error
+    const std::wstring realCollideRoot = testRoot + L"\\AppStore";
+    const std::wstring oldAppKey = oldSid->ToString() + L"-1006";
+    const std::wstring newAppKey = newSid->ToString() + L"-1006";
+    HKEY rawAppRoot = nullptr;
+    EXPECT_TRUE(::RegCreateKeyExW(HKEY_CURRENT_USER, realCollideRoot.c_str(), 0, nullptr, 0,
+                                  KEY_ALL_ACCESS, nullptr, &rawAppRoot, nullptr) == ERROR_SUCCESS);
+    UniqueRegKey appRootGuard(rawAppRoot);
+
+    HKEY rawOldApp = nullptr;
+    EXPECT_TRUE(::RegCreateKeyExW(appRootGuard.get(), oldAppKey.c_str(), 0, nullptr, 0,
+                                  KEY_ALL_ACCESS, nullptr, &rawOldApp, nullptr) == ERROR_SUCCESS);
+    const std::wstring fromOld = L"MigratedData";
+    ::RegSetValueExW(rawOldApp, L"Setting", 0, REG_SZ,
+                     reinterpret_cast<const BYTE*>(fromOld.c_str()),
+                     static_cast<DWORD>((fromOld.size() + 1) * sizeof(wchar_t)));
+    ::RegCloseKey(rawOldApp);
+
+    HKEY rawNewApp = nullptr;
+    EXPECT_TRUE(::RegCreateKeyExW(appRootGuard.get(), newAppKey.c_str(), 0, nullptr, 0,
+                                  KEY_ALL_ACCESS, nullptr, &rawNewApp, nullptr) == ERROR_SUCCESS);
+    const std::wstring keepData = L"ImportantExistingData";
+    ::RegSetValueExW(rawNewApp, L"Setting", 0, REG_SZ,
+                     reinterpret_cast<const BYTE*>(keepData.c_str()),
+                     static_cast<DWORD>((keepData.size() + 1) * sizeof(wchar_t)));
+    ::RegCloseKey(rawNewApp);
+    appRootGuard.reset();
+
+    MutationContext collideCtx{ liveCfg, *oldSid, *newSid, logger, {}, std::nullopt, std::nullopt };
+    RegistrySidMutator::ProcessKeyTree(HKEY_CURRENT_USER, realCollideRoot, collideCtx);
+    EXPECT_TRUE(collideCtx.stats.registryKeysRenamed == 1);
+    EXPECT_TRUE(collideCtx.stats.errorsEncountered == 1); // Non-stale collision counted as error
+
+    // Verify colliding key's real data is preserved intact at <newAppKey>.WinSidShift-bak
+    HKEY verifyPreserved = nullptr;
+    const std::wstring preservedPath = realCollideRoot + L"\\" + newAppKey + L".WinSidShift-bak";
+    EXPECT_TRUE(::RegOpenKeyExW(HKEY_CURRENT_USER, preservedPath.c_str(), 0, KEY_READ, &verifyPreserved) == ERROR_SUCCESS);
+    if (verifyPreserved != nullptr) {
+        wchar_t valBuf[128]{};
+        DWORD valSize = sizeof(valBuf);
+        EXPECT_TRUE(::RegQueryValueExW(verifyPreserved, L"Setting", nullptr, nullptr,
+                                       reinterpret_cast<LPBYTE>(valBuf), &valSize) == ERROR_SUCCESS);
+        EXPECT_TRUE(std::wstring(valBuf) == keepData);
+        ::RegCloseKey(verifyPreserved);
     }
 
     ::RegDeleteTreeW(HKEY_CURRENT_USER, testRoot.c_str());

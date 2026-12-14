@@ -3,6 +3,14 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.5] - 2026-12-14
+
+### Fixed
+- **Zero-Data-Loss Atomic Key Collision Handling (High)**: Replaced blind `RegDeleteTreeW` on colliding target keys with atomic backup-before-rename (`<newName>.WinSidShift-bak`) plus automatic rollback if `RegRenameKey(oldName -> newName)` fails. Only clearly stale `ProfileList` collisions (`State` temporary flag, `C:\Users\TEMP*`, or `<sourceProfile>.<suffix>` duplicate) are cleaned up automatically after rename succeeds; every other colliding key is preserved intact with its ACLs at `<newName>.WinSidShift-bak` and logged/counted as an error.
+- **Removed `RegCopyTreeW` Fallback (Medium)**: Eliminated `RegCopyTreeW` fallback so custom security descriptors (e.g., `SECURITY` hive and user-specific keys) are never silently stripped to inherited defaults.
+- **Counted All Cleanup Failures (Low)**: Any failure to remove a stale collision backup is now logged as an error and counted in `errorsEncountered`.
+- Added regression test verifying that a non-stale colliding key's real data is preserved intact at `.WinSidShift-bak` and counted as an error.
+
 ## [0.5.4] - 2026-12-14
 
 ### Fixed

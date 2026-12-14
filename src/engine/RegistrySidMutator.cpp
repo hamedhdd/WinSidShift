@@ -505,6 +505,19 @@ private:
     bool disabledTemporarily_ = false;
 };
 
+bool EndsWithIgnoreCase(const std::wstring& str, const std::wstring& suffix) {
+    if (str.size() < suffix.size()) {
+        return false;
+    }
+    const std::size_t offset = str.size() - suffix.size();
+    for (std::size_t i = 0; i < suffix.size(); ++i) {
+        if (std::towlower(str[offset + i]) != std::towlower(suffix[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool SubKeyExists(HKEY parent, const std::wstring& childName) {
     HKEY raw = nullptr;
     if (::RegOpenKeyExW(parent, childName.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &raw) == ERROR_SUCCESS) {
@@ -514,52 +527,196 @@ bool SubKeyExists(HKEY parent, const std::wstring& childName) {
     return false;
 }
 
-// Renames oldName -> newName safely even when newName already exists (on Windows 11,
-// RegRenameKey returns ERROR_ACCESS_DENIED (5) on target collision!).
-// If a stale colliding target key exists, deletes it first; if RegRenameKey still fails,
-// falls back to RegCopyTreeW + RegDeleteTreeW.
-LONG RenameSubKeyWithFallback(
+std::wstring ReadSubKeySzValue(HKEY parent, const std::wstring& subKeyName, const wchar_t* valueName) {
+    HKEY raw = nullptr;
+    if (::RegOpenKeyExW(parent, subKeyName.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &raw) != ERROR_SUCCESS) {
+        return {};
+    }
+    UniqueRegKey guard(raw);
+    DWORD type = 0;
+    DWORD byteSize = 0;
+    if (::RegQueryValueExW(guard.get(), valueName, nullptr, &type, nullptr, &byteSize) != ERROR_SUCCESS ||
+        (type != REG_SZ && type != REG_EXPAND_SZ) || byteSize < sizeof(wchar_t)) {
+        return {};
+    }
+    std::vector<wchar_t> buf((byteSize / sizeof(wchar_t)) + 1, L'\0');
+    if (::RegQueryValueExW(guard.get(), valueName, nullptr, &type,
+                           reinterpret_cast<LPBYTE>(buf.data()), &byteSize) != ERROR_SUCCESS) {
+        return {};
+    }
+    return std::wstring(buf.data());
+}
+
+bool ReadSubKeyDwordValue(HKEY parent, const std::wstring& subKeyName, const wchar_t* valueName, DWORD& outVal) {
+    HKEY raw = nullptr;
+    if (::RegOpenKeyExW(parent, subKeyName.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &raw) != ERROR_SUCCESS) {
+        return false;
+    }
+    UniqueRegKey guard(raw);
+    DWORD type = 0;
+    DWORD size = sizeof(DWORD);
+    return ::RegQueryValueExW(guard.get(), valueName, nullptr, &type,
+                              reinterpret_cast<LPBYTE>(&outVal), &size) == ERROR_SUCCESS &&
+           type == REG_DWORD;
+}
+
+// Returns true ONLY when collidingKey is clearly a stale temporary/duplicate ProfileList entry:
+// - Parent path ends with \ProfileList, AND
+//   (a) State has a temporary-profile flag (0x80 or 0x8000), OR
+//   (b) ProfileImagePath is under \Users\TEMP (e.g., C:\Users\TEMP or C:\Users\TEMP.HOST), OR
+//   (c) ProfileImagePath is a Windows-generated duplicate of sourceKey's path (e.g., C:\Users\hamed.HOST.000).
+bool IsClearlyStaleProfileListEntry(
+    HKEY parent,
+    const std::wstring& displayPath,
+    const std::wstring& sourceKeyName,
+    const std::wstring& collidingKeyName) {
+    if (!EndsWithIgnoreCase(displayPath, L"\\ProfileList")) {
+        return false;
+    }
+
+    DWORD stateFlags = 0;
+    if (ReadSubKeyDwordValue(parent, collidingKeyName, L"State", stateFlags)) {
+        constexpr DWORD kTempProfileBits = 0x00000080u | 0x00008000u;
+        if ((stateFlags & kTempProfileBits) != 0) {
+            return true;
+        }
+    }
+
+    const std::wstring collidePath = ReadSubKeySzValue(parent, collidingKeyName, L"ProfileImagePath");
+    if (collidePath.empty()) {
+        return false;
+    }
+
+    auto toLower = [](std::wstring s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) {
+            return static_cast<wchar_t>(std::towlower(c));
+        });
+        return s;
+    };
+
+    const std::wstring collideLower = toLower(collidePath);
+    if (collideLower.find(L"\\users\\temp") != std::wstring::npos) {
+        // Match ...\Users\TEMP or ...\Users\TEMP.*
+        const auto pos = collideLower.find(L"\\users\\temp");
+        const std::size_t after = pos + 11;
+        if (after == collideLower.size() || collideLower[after] == L'.' || collideLower[after] == L'\\') {
+            return true;
+        }
+    }
+
+    const std::wstring sourcePath = ReadSubKeySzValue(parent, sourceKeyName, L"ProfileImagePath");
+    if (!sourcePath.empty()) {
+        const std::wstring sourceLower = toLower(sourcePath);
+        if (collideLower.rfind(sourceLower + L".", 0) == 0) {
+            return true; // e.g., C:\Users\hamed.DESKTOP-XXXX or .000 colliding with C:\Users\hamed
+        }
+    }
+
+    return false;
+}
+
+std::wstring MakeUniqueBackupKeyName(HKEY parent, const std::wstring& baseName) {
+    const std::wstring first = baseName + L".WinSidShift-bak";
+    if (!SubKeyExists(parent, first)) {
+        return first;
+    }
+    for (int i = 1; i < 1000; ++i) {
+        const std::wstring candidate = first + L"-" + std::to_wstring(i);
+        if (!SubKeyExists(parent, candidate)) {
+            return candidate;
+        }
+    }
+    return {};
+}
+
+struct SafeRenameOutcome {
+    bool succeeded = false;
+    bool hadNonStaleCollisionOrError = false;
+    std::wstring preservedBackupName;
+};
+
+// Atomically renames oldName -> newName using RegRenameKey ONLY (preserving all custom
+// security descriptors without RegCopyTreeW).
+// If newName already exists:
+// - Moves newName aside to <newName>.WinSidShift-bak first.
+// - Calls RegRenameKey(oldName -> newName).
+// - If that rename fails, rolls back <backupName> -> newName so zero data is lost.
+// - If that rename succeeds:
+//     * If newName was clearly a stale ProfileList entry, deletes <backupName> (counting errors if delete fails).
+//     * Otherwise, NEVER deletes <backupName> — preserves both keys intact and logs/counts an error.
+SafeRenameOutcome RenameSubKeySafely(
     HKEY parent,
     const std::wstring& oldName,
     const std::wstring& newName,
     const std::wstring& displayPath,
     ILogger& logger) {
-    if (SubKeyExists(parent, newName)) {
-        logger.Info(L"Removing colliding target key before rename: " + displayPath + L"\\" + newName);
-        const LONG delSt = ::RegDeleteTreeW(parent, newName.c_str());
-        if (delSt != ERROR_SUCCESS && delSt != ERROR_FILE_NOT_FOUND) {
-            logger.Warn(L"RegDeleteTreeW on colliding target returned error " + std::to_wstring(delSt) +
-                        L": " + displayPath + L"\\" + newName);
+    SafeRenameOutcome outcome;
+
+    if (!SubKeyExists(parent, newName)) {
+        const LONG renSt = ::RegRenameKey(parent, oldName.c_str(), newName.c_str());
+        if (renSt == ERROR_SUCCESS) {
+            outcome.succeeded = true;
+        } else {
+            logger.Error(L"RegRenameKey failed (error " + std::to_wstring(renSt) + L"): " +
+                         displayPath + L"\\" + oldName);
+            outcome.hadNonStaleCollisionOrError = true;
         }
+        return outcome;
+    }
+
+    const bool isStaleProfile = IsClearlyStaleProfileListEntry(parent, displayPath, oldName, newName);
+    const std::wstring backupName = MakeUniqueBackupKeyName(parent, newName);
+    if (backupName.empty()) {
+        logger.Error(L"Could not allocate unique backup name for colliding key: " + displayPath + L"\\" + newName);
+        outcome.hadNonStaleCollisionOrError = true;
+        return outcome;
+    }
+
+    const LONG moveAsideSt = ::RegRenameKey(parent, newName.c_str(), backupName.c_str());
+    if (moveAsideSt != ERROR_SUCCESS) {
+        logger.Error(L"Could not move colliding key aside (error " + std::to_wstring(moveAsideSt) + L"): " +
+                     displayPath + L"\\" + newName + L" (both keys left untouched)");
+        outcome.hadNonStaleCollisionOrError = true;
+        return outcome;
     }
 
     const LONG renSt = ::RegRenameKey(parent, oldName.c_str(), newName.c_str());
-    if (renSt == ERROR_SUCCESS) {
-        return ERROR_SUCCESS;
+    if (renSt != ERROR_SUCCESS) {
+        // Atomic rollback: restore colliding key back to newName so zero data is ever lost
+        const LONG rollbackSt = ::RegRenameKey(parent, backupName.c_str(), newName.c_str());
+        if (rollbackSt != ERROR_SUCCESS) {
+            logger.Error(L"RegRenameKey failed (error " + std::to_wstring(renSt) + L") AND rollback of " +
+                         backupName + L" failed (error " + std::to_wstring(rollbackSt) + L"): " +
+                         displayPath + L"\\" + oldName);
+        } else {
+            logger.Error(L"RegRenameKey failed (error " + std::to_wstring(renSt) + L"); restored original key: " +
+                         displayPath + L"\\" + newName);
+        }
+        outcome.hadNonStaleCollisionOrError = true;
+        return outcome;
     }
 
-    // Fallback: create newName, copy entire subtree from oldName, then delete oldName
-    HKEY rawDest = nullptr;
-    const LONG createSt = ::RegCreateKeyExW(
-        parent, newName.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
-        KEY_ALL_ACCESS | KEY_WOW64_64KEY, nullptr, &rawDest, nullptr);
-    if (createSt != ERROR_SUCCESS || rawDest == nullptr) {
-        return renSt;
-    }
-    UniqueRegKey destGuard(rawDest);
+    outcome.succeeded = true;
 
-    const LONG copySt = ::RegCopyTreeW(parent, oldName.c_str(), destGuard.get());
-    if (copySt != ERROR_SUCCESS) {
-        return renSt;
+    if (isStaleProfile) {
+        logger.Info(L"Replaced clearly stale ProfileList collision " + displayPath + L"\\" + newName +
+                    L"; removing stale backup " + backupName);
+        const LONG delSt = ::RegDeleteTreeW(parent, backupName.c_str());
+        if (delSt != ERROR_SUCCESS && delSt != ERROR_FILE_NOT_FOUND) {
+            logger.Error(L"Failed to remove stale collision backup (error " + std::to_wstring(delSt) + L"): " +
+                         displayPath + L"\\" + backupName);
+            outcome.hadNonStaleCollisionOrError = true;
+            outcome.preservedBackupName = backupName;
+        }
+    } else {
+        // Non-stale collision: preserve the colliding key intact with its ACLs at backupName and log an error
+        logger.Error(L"Collision renaming " + displayPath + L"\\" + oldName + L" -> " + newName +
+                     L": preserved pre-existing key with its permissions at " + displayPath + L"\\" + backupName);
+        outcome.hadNonStaleCollisionOrError = true;
+        outcome.preservedBackupName = backupName;
     }
 
-    // Best-effort cleanup of oldName after successful copy
-    const LONG rmOldSt = ::RegDeleteTreeW(parent, oldName.c_str());
-    if (rmOldSt != ERROR_SUCCESS && rmOldSt != ERROR_FILE_NOT_FOUND) {
-        logger.Warn(L"Copied key to " + newName + L" via fallback, but could not remove old key " +
-                    oldName + L" (error " + std::to_wstring(rmOldSt) + L").");
-    }
-    return ERROR_SUCCESS;
+    return outcome;
 }
 
 } // namespace
@@ -635,8 +792,12 @@ void RegistrySidMutator::ProcessKeyHandle(
         };
 
         for (const auto& childName : subKeys) {
-            if (renamedTargetsLower.count(toLowerStr(childName)) > 0) {
+            const std::wstring childLower = toLowerStr(childName);
+            if (renamedTargetsLower.count(childLower) > 0) {
                 continue; // Already replaced by an earlier rename in this directory
+            }
+            if (childLower.find(L".winsidshift-bak") != std::wstring::npos) {
+                continue; // Never re-rename or mutate preserved collision backups
             }
             if (IsRegistrySymbolicLink(key, childName)) {
                 continue;
@@ -649,14 +810,16 @@ void RegistrySidMutator::ProcessKeyHandle(
 
             if (nameHits > 0) {
                 if (!ctx.config.dryRun) {
-                    const LONG renSt = RenameSubKeyWithFallback(key, childName, renamed, displayPath, ctx.logger);
-                    if (renSt == ERROR_SUCCESS) {
+                    const SafeRenameOutcome outcome = RenameSubKeySafely(key, childName, renamed, displayPath, ctx.logger);
+                    if (outcome.succeeded) {
                         effectiveName = renamed;
                         renamedTargetsLower.insert(toLowerStr(renamed));
+                        if (!outcome.preservedBackupName.empty()) {
+                            renamedTargetsLower.insert(toLowerStr(outcome.preservedBackupName));
+                        }
                         ++ctx.stats.registryKeysRenamed;
-                    } else {
-                        ctx.logger.Error(L"RegRenameKey failed (error " + std::to_wstring(renSt) + L"): " +
-                                         displayPath + L"\\" + childName);
+                    }
+                    if (outcome.hadNonStaleCollisionOrError) {
                         ++ctx.stats.errorsEncountered;
                     }
                 } else {
