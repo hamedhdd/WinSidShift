@@ -3,6 +3,13 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.4] - 2026-12-14
+
+### Fixed
+- **Collision-Safe Registry Key Renaming (`ProfileList` / `/REVERT` Profile Loss Fix)**: On Windows 11, `RegRenameKey` returns `ERROR_ACCESS_DENIED (5)` whenever the target subkey already exists (which left `ProfileList` pointing to the wrong SID after `/REVERT` and caused Windows to create new `*.000` profile folders). `RegistrySidMutator` now removes stale colliding target keys before calling `RegRenameKey`, falls back to `RegCopyTreeW` + `RegDeleteTreeW` if `RegRenameKey` still fails, and deduplicates renamed targets in the loop.
+- **Wait for User Hive Unload After Logoff**: `TempServiceHost::LogoffInteractiveUsers` now polls `HKEY_USERS` for up to 20 seconds after `WTSLogoffSession` so `ProfSvc` finishes unloading `NTUSER.DAT` and `UsrClass.dat` before `ProfileList` is modified and offline user hives are mounted.
+- Added colliding-key rename regression test to `TestIsolatedRegistryMutator`.
+
 ## [0.5.3] - 2026-12-14
 
 ### Fixed

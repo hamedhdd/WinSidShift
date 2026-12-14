@@ -505,6 +505,63 @@ private:
     bool disabledTemporarily_ = false;
 };
 
+bool SubKeyExists(HKEY parent, const std::wstring& childName) {
+    HKEY raw = nullptr;
+    if (::RegOpenKeyExW(parent, childName.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &raw) == ERROR_SUCCESS) {
+        ::RegCloseKey(raw);
+        return true;
+    }
+    return false;
+}
+
+// Renames oldName -> newName safely even when newName already exists (on Windows 11,
+// RegRenameKey returns ERROR_ACCESS_DENIED (5) on target collision!).
+// If a stale colliding target key exists, deletes it first; if RegRenameKey still fails,
+// falls back to RegCopyTreeW + RegDeleteTreeW.
+LONG RenameSubKeyWithFallback(
+    HKEY parent,
+    const std::wstring& oldName,
+    const std::wstring& newName,
+    const std::wstring& displayPath,
+    ILogger& logger) {
+    if (SubKeyExists(parent, newName)) {
+        logger.Info(L"Removing colliding target key before rename: " + displayPath + L"\\" + newName);
+        const LONG delSt = ::RegDeleteTreeW(parent, newName.c_str());
+        if (delSt != ERROR_SUCCESS && delSt != ERROR_FILE_NOT_FOUND) {
+            logger.Warn(L"RegDeleteTreeW on colliding target returned error " + std::to_wstring(delSt) +
+                        L": " + displayPath + L"\\" + newName);
+        }
+    }
+
+    const LONG renSt = ::RegRenameKey(parent, oldName.c_str(), newName.c_str());
+    if (renSt == ERROR_SUCCESS) {
+        return ERROR_SUCCESS;
+    }
+
+    // Fallback: create newName, copy entire subtree from oldName, then delete oldName
+    HKEY rawDest = nullptr;
+    const LONG createSt = ::RegCreateKeyExW(
+        parent, newName.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
+        KEY_ALL_ACCESS | KEY_WOW64_64KEY, nullptr, &rawDest, nullptr);
+    if (createSt != ERROR_SUCCESS || rawDest == nullptr) {
+        return renSt;
+    }
+    UniqueRegKey destGuard(rawDest);
+
+    const LONG copySt = ::RegCopyTreeW(parent, oldName.c_str(), destGuard.get());
+    if (copySt != ERROR_SUCCESS) {
+        return renSt;
+    }
+
+    // Best-effort cleanup of oldName after successful copy
+    const LONG rmOldSt = ::RegDeleteTreeW(parent, oldName.c_str());
+    if (rmOldSt != ERROR_SUCCESS && rmOldSt != ERROR_FILE_NOT_FOUND) {
+        logger.Warn(L"Copied key to " + newName + L" via fallback, but could not remove old key " +
+                    oldName + L" (error " + std::to_wstring(rmOldSt) + L").");
+    }
+    return ERROR_SUCCESS;
+}
+
 } // namespace
 
 bool RegistrySidMutator::ShouldRun(const MutationContext& ctx) const {
@@ -569,7 +626,18 @@ void RegistrySidMutator::ProcessKeyHandle(
             }
         }
 
+        std::set<std::wstring> renamedTargetsLower;
+        auto toLowerStr = [](std::wstring s) {
+            std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) {
+                return static_cast<wchar_t>(std::towlower(c));
+            });
+            return s;
+        };
+
         for (const auto& childName : subKeys) {
+            if (renamedTargetsLower.count(toLowerStr(childName)) > 0) {
+                continue; // Already replaced by an earlier rename in this directory
+            }
             if (IsRegistrySymbolicLink(key, childName)) {
                 continue;
             }
@@ -581,9 +649,10 @@ void RegistrySidMutator::ProcessKeyHandle(
 
             if (nameHits > 0) {
                 if (!ctx.config.dryRun) {
-                    const LONG renSt = ::RegRenameKey(key, childName.c_str(), renamed.c_str());
+                    const LONG renSt = RenameSubKeyWithFallback(key, childName, renamed, displayPath, ctx.logger);
                     if (renSt == ERROR_SUCCESS) {
                         effectiveName = renamed;
+                        renamedTargetsLower.insert(toLowerStr(renamed));
                         ++ctx.stats.registryKeysRenamed;
                     } else {
                         ctx.logger.Error(L"RegRenameKey failed (error " + std::to_wstring(renSt) + L"): " +

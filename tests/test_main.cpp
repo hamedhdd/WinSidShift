@@ -268,10 +268,26 @@ void TestIsolatedRegistryMutator() {
                                  static_cast<DWORD>(oldSid->Bytes().size())) == ERROR_SUCCESS);
 
     const std::wstring oldChild = oldSid->ToString() + L"-1005";
+    const std::wstring newChild = newSid->ToString() + L"-1005";
     HKEY rawChild = nullptr;
     EXPECT_TRUE(::RegCreateKeyExW(rootGuard.get(), oldChild.c_str(), 0, nullptr, 0,
                                   KEY_ALL_ACCESS, nullptr, &rawChild, nullptr) == ERROR_SUCCESS);
+    const std::wstring realPath = L"C:\\Users\\RealUser";
+    EXPECT_TRUE(::RegSetValueExW(rawChild, L"ProfileImagePath", 0, REG_SZ,
+                                 reinterpret_cast<const BYTE*>(realPath.c_str()),
+                                 static_cast<DWORD>((realPath.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
     ::RegCloseKey(rawChild);
+
+    // Pre-create a stale colliding target key (simulating ProfileList collision on /REVERT where
+    // Windows 11 RegRenameKey would otherwise fail with ERROR_ACCESS_DENIED = 5!)
+    HKEY rawCollide = nullptr;
+    EXPECT_TRUE(::RegCreateKeyExW(rootGuard.get(), newChild.c_str(), 0, nullptr, 0,
+                                  KEY_ALL_ACCESS, nullptr, &rawCollide, nullptr) == ERROR_SUCCESS);
+    const std::wstring stalePath = L"C:\\Users\\TEMP";
+    EXPECT_TRUE(::RegSetValueExW(rawCollide, L"ProfileImagePath", 0, REG_SZ,
+                                 reinterpret_cast<const BYTE*>(stalePath.c_str()),
+                                 static_cast<DWORD>((stalePath.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS);
+    ::RegCloseKey(rawCollide);
     rootGuard.reset();
 
     ConsoleFileLogger logger(L"", false);
@@ -291,11 +307,23 @@ void TestIsolatedRegistryMutator() {
     EXPECT_TRUE(liveCtx.stats.registryKeysRenamed == 1);
     EXPECT_TRUE(liveCtx.stats.errorsEncountered == 0);
 
+    // Verify renamed subkey exists AND contains the real ProfileImagePath (stale TEMP was replaced)
     HKEY verifyChild = nullptr;
-    const std::wstring expectedChild = testRoot + L"\\" + newSid->ToString() + L"-1005";
+    const std::wstring expectedChild = testRoot + L"\\" + newChild;
     EXPECT_TRUE(::RegOpenKeyExW(HKEY_CURRENT_USER, expectedChild.c_str(), 0, KEY_READ, &verifyChild) == ERROR_SUCCESS);
     if (verifyChild != nullptr) {
+        wchar_t valBuf[128]{};
+        DWORD valSize = sizeof(valBuf);
+        EXPECT_TRUE(::RegQueryValueExW(verifyChild, L"ProfileImagePath", nullptr, nullptr,
+                                       reinterpret_cast<LPBYTE>(valBuf), &valSize) == ERROR_SUCCESS);
+        EXPECT_TRUE(std::wstring(valBuf) == realPath);
         ::RegCloseKey(verifyChild);
+    }
+    // Verify old subkey is gone
+    HKEY verifyOld = nullptr;
+    EXPECT_TRUE(::RegOpenKeyExW(HKEY_CURRENT_USER, (testRoot + L"\\" + oldChild).c_str(), 0, KEY_READ, &verifyOld) != ERROR_SUCCESS);
+    if (verifyOld != nullptr) {
+        ::RegCloseKey(verifyOld);
     }
 
     ::RegDeleteTreeW(HKEY_CURRENT_USER, testRoot.c_str());

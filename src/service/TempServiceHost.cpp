@@ -4,11 +4,35 @@
 
 #include <windows.h>
 #include <wtsapi32.h>
+#include <cwctype>
 #include <vector>
 
 namespace winsidshift {
 
 namespace {
+
+bool HasLoadedDomainUserHives() {
+    DWORD subCount = 0;
+    DWORD maxLen = 0;
+    if (::RegQueryInfoKeyW(HKEY_USERS, nullptr, nullptr, nullptr, &subCount, &maxLen,
+                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS ||
+        subCount == 0) {
+        return false;
+    }
+    std::vector<wchar_t> buf(static_cast<std::size_t>(maxLen) + 2, L'\0');
+    for (DWORD i = 0; i < subCount; ++i) {
+        DWORD len = static_cast<DWORD>(buf.size());
+        if (::RegEnumKeyExW(HKEY_USERS, i, buf.data(), &len, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            std::wstring name(buf.data(), len);
+            if (name.size() >= 9 &&
+                (name[0] == L'S' || name[0] == L's') &&
+                name.compare(1, 8, L"-1-5-21-") == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
 SERVICE_STATUS g_serviceStatus{};
@@ -161,6 +185,20 @@ void TempServiceHost::LogoffInteractiveUsers(ILogger& logger) {
         }
     }
     ::WTSFreeMemory(sessions);
+
+    // Wait up to 20s for ProfSvc to finish asynchronously unloading user hives (NTUSER.DAT / UsrClass.dat)
+    // so ProfileList is not modified while a user hive is still actively mounted.
+    if (HasLoadedDomainUserHives()) {
+        logger.Info(L"Waiting for User Profile Service to finish unloading user registry hives...");
+        for (int i = 0; i < 40; ++i) {
+            ::Sleep(500);
+            if (!HasLoadedDomainUserHives()) {
+                logger.Info(L"All domain/local user hives unloaded cleanly.");
+                return;
+            }
+        }
+        logger.Warn(L"One or more user hives remained loaded after 20s; will process them in-place.");
+    }
 }
 
 bool TempServiceHost::TriggerPowerAction(FinishAction action, ILogger& logger) {
