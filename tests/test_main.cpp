@@ -313,7 +313,7 @@ void TestIsolatedRegistryMutator() {
     EXPECT_TRUE(liveCtx.stats.registryKeysRenamed == 1);
     EXPECT_TRUE(liveCtx.stats.errorsEncountered == 0);
 
-    // Verify stale TEMP ProfileList collision was replaced cleanly and no .WinSidShift-bak remains
+    // Verify stale TEMP ProfileList collision was moved aside with 0 errors AND preserved at .WinSidShift-bak
     HKEY verifyChild = nullptr;
     const std::wstring expectedChild = testRoot + L"\\ProfileList\\" + newChild;
     EXPECT_TRUE(::RegOpenKeyExW(HKEY_CURRENT_USER, expectedChild.c_str(), 0, KEY_READ, &verifyChild) == ERROR_SUCCESS);
@@ -326,8 +326,15 @@ void TestIsolatedRegistryMutator() {
         ::RegCloseKey(verifyChild);
     }
     HKEY verifyStaleBak = nullptr;
-    EXPECT_TRUE(::RegOpenKeyExW(HKEY_CURRENT_USER, (expectedChild + L".WinSidShift-bak").c_str(), 0, KEY_READ, &verifyStaleBak) != ERROR_SUCCESS);
-    if (verifyStaleBak != nullptr) ::RegCloseKey(verifyStaleBak);
+    EXPECT_TRUE(::RegOpenKeyExW(HKEY_CURRENT_USER, (expectedChild + L".WinSidShift-bak").c_str(), 0, KEY_READ, &verifyStaleBak) == ERROR_SUCCESS);
+    if (verifyStaleBak != nullptr) {
+        wchar_t valBuf[128]{};
+        DWORD valSize = sizeof(valBuf);
+        EXPECT_TRUE(::RegQueryValueExW(verifyStaleBak, L"ProfileImagePath", nullptr, nullptr,
+                                       reinterpret_cast<LPBYTE>(valBuf), &valSize) == ERROR_SUCCESS);
+        EXPECT_TRUE(std::wstring(valBuf) == stalePath);
+        ::RegCloseKey(verifyStaleBak);
+    }
 
     // Case 2: Non-stale real-data collision MUST NEVER delete the colliding key — must preserve at .WinSidShift-bak & count error
     const std::wstring realCollideRoot = testRoot + L"\\AppStore";

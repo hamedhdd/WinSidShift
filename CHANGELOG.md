@@ -3,6 +3,13 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.6] - 2026-12-14
+
+### Fixed
+- **Correct Temporary-Profile `State` Bitmask (Medium)**: Fixed `kTempProfileBits` in `IsClearlyStaleProfileListEntry` from `0x80 | 0x8000` (`0x80` is `PROFILE_GUEST_USER`) to `0x800 | 0x8000` (`PROFILE_TEMP_ASSIGNED` | `.bak` flag).
+- **Strictly Non-Destructive Collision Handling (Low)**: `RenameSubKeySafely` now **never deletes** any moved `.WinSidShift-bak` key — even stale `ProfileList` collisions are preserved at `<newName>.WinSidShift-bak` with a warning (`errorsEncountered` unchanged), while non-stale collisions log an error and increment `errorsEncountered`.
+- **Treat `ERROR_ACCESS_DENIED` as Existing Key in `SubKeyExists` (Nit)**: Ensures unreadable colliding subkeys are detected as collisions for clearer diagnostics.
+
 ## [0.5.5] - 2026-12-14
 
 ### Fixed

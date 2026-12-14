@@ -520,11 +520,13 @@ bool EndsWithIgnoreCase(const std::wstring& str, const std::wstring& suffix) {
 
 bool SubKeyExists(HKEY parent, const std::wstring& childName) {
     HKEY raw = nullptr;
-    if (::RegOpenKeyExW(parent, childName.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &raw) == ERROR_SUCCESS) {
+    const LONG st = ::RegOpenKeyExW(parent, childName.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &raw);
+    if (st == ERROR_SUCCESS) {
         ::RegCloseKey(raw);
         return true;
     }
-    return false;
+    // A key that denies KEY_READ still exists and will collide with RegRenameKey
+    return st == ERROR_ACCESS_DENIED;
 }
 
 std::wstring ReadSubKeySzValue(HKEY parent, const std::wstring& subKeyName, const wchar_t* valueName) {
@@ -560,11 +562,12 @@ bool ReadSubKeyDwordValue(HKEY parent, const std::wstring& subKeyName, const wch
            type == REG_DWORD;
 }
 
-// Returns true ONLY when collidingKey is clearly a stale temporary/duplicate ProfileList entry:
+// Returns true ONLY when collidingKey looks like a stale temporary/duplicate ProfileList entry:
 // - Parent path ends with \ProfileList, AND
-//   (a) State has a temporary-profile flag (0x80 or 0x8000), OR
+//   (a) State has PROFILE_TEMP_ASSIGNED (0x800) or .bak entry flag (0x8000), OR
 //   (b) ProfileImagePath is under \Users\TEMP (e.g., C:\Users\TEMP or C:\Users\TEMP.HOST), OR
 //   (c) ProfileImagePath is a Windows-generated duplicate of sourceKey's path (e.g., C:\Users\hamed.HOST.000).
+// Note: Used only to classify warning vs. error — colliding keys are NEVER deleted.
 bool IsClearlyStaleProfileListEntry(
     HKEY parent,
     const std::wstring& displayPath,
@@ -576,7 +579,7 @@ bool IsClearlyStaleProfileListEntry(
 
     DWORD stateFlags = 0;
     if (ReadSubKeyDwordValue(parent, collidingKeyName, L"State", stateFlags)) {
-        constexpr DWORD kTempProfileBits = 0x00000080u | 0x00008000u;
+        constexpr DWORD kTempProfileBits = 0x00000800u | 0x00008000u;
         if ((stateFlags & kTempProfileBits) != 0) {
             return true;
         }
@@ -636,14 +639,14 @@ struct SafeRenameOutcome {
 };
 
 // Atomically renames oldName -> newName using RegRenameKey ONLY (preserving all custom
-// security descriptors without RegCopyTreeW).
+// security descriptors and NEVER deleting colliding keys).
 // If newName already exists:
 // - Moves newName aside to <newName>.WinSidShift-bak first.
 // - Calls RegRenameKey(oldName -> newName).
-// - If that rename fails, rolls back <backupName> -> newName so zero data is lost.
-// - If that rename succeeds:
-//     * If newName was clearly a stale ProfileList entry, deletes <backupName> (counting errors if delete fails).
-//     * Otherwise, NEVER deletes <backupName> — preserves both keys intact and logs/counts an error.
+// - If that rename fails, rolls back <backupName> -> newName so nothing changes.
+// - If that rename succeeds, ALWAYS preserves <backupName> in place:
+//     * Clearly stale ProfileList entry -> logs WARN (errorsEncountered unchanged).
+//     * Any other collision            -> logs ERROR and increments errorsEncountered.
 SafeRenameOutcome RenameSubKeySafely(
     HKEY parent,
     const std::wstring& oldName,
@@ -697,23 +700,15 @@ SafeRenameOutcome RenameSubKeySafely(
     }
 
     outcome.succeeded = true;
+    outcome.preservedBackupName = backupName;
 
     if (isStaleProfile) {
-        logger.Info(L"Replaced clearly stale ProfileList collision " + displayPath + L"\\" + newName +
-                    L"; removing stale backup " + backupName);
-        const LONG delSt = ::RegDeleteTreeW(parent, backupName.c_str());
-        if (delSt != ERROR_SUCCESS && delSt != ERROR_FILE_NOT_FOUND) {
-            logger.Error(L"Failed to remove stale collision backup (error " + std::to_wstring(delSt) + L"): " +
-                         displayPath + L"\\" + backupName);
-            outcome.hadNonStaleCollisionOrError = true;
-            outcome.preservedBackupName = backupName;
-        }
+        logger.Warn(L"Moved stale ProfileList collision aside to " + displayPath + L"\\" + backupName +
+                    L" (preserved, not deleted).");
     } else {
-        // Non-stale collision: preserve the colliding key intact with its ACLs at backupName and log an error
         logger.Error(L"Collision renaming " + displayPath + L"\\" + oldName + L" -> " + newName +
                      L": preserved pre-existing key with its permissions at " + displayPath + L"\\" + backupName);
         outcome.hadNonStaleCollisionOrError = true;
-        outcome.preservedBackupName = backupName;
     }
 
     return outcome;
