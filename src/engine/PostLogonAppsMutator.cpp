@@ -448,9 +448,12 @@ std::wstring PostLogonAppsMutator::BuildPostLogonScript(
     ps += L"                    $act.Path = $explorerExe\n";
     ps += L"                    $tmpTaskName = \"WinSidShift_StartExplorer_$mySessionId\"\n";
     ps += L"                    $reg = $rootFolder.RegisterTaskDefinition($tmpTaskName, $td, 6, $curSid, $null, 3, $null)\n";
-    ps += L"                    [void]$reg.Run($null)\n";
-    ps += L"                    Start-Sleep -Seconds 2\n";
-    ps += L"                    try { $rootFolder.DeleteTask($tmpTaskName, 0) } catch {}\n";
+    ps += L"                    try {\n";
+    ps += L"                        [void]$reg.Run($null)\n";
+    ps += L"                        Start-Sleep -Seconds 2\n";
+    ps += L"                    } finally {\n";
+    ps += L"                        try { $rootFolder.DeleteTask($tmpTaskName, 0) } catch {}\n";
+    ps += L"                    }\n";
     ps += L"                    Write-Log \"Triggered non-elevated (LUA) explorer.exe for session $mySessionId.\"\n";
     ps += L"                } else {\n";
     ps += L"                    Start-Process -FilePath $explorerExe -ErrorAction SilentlyContinue\n";
