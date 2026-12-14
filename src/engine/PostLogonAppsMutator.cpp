@@ -269,9 +269,9 @@ std::wstring PostLogonAppsMutator::BuildPostLogonScript(
     ps += L"$registered = 0\n";
     ps += L"$skippedInUse = 0\n";
     ps += L"$failed = 0\n";
-    ps += L"$scriptStartUtc = [DateTime]::UtcNow\n";
     ps += L"$mySessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId\n";
-    ps += L"$explorerAtStart = [bool](Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySessionId })\n\n";
+    ps += L"function Test-HasExplorer { return [bool](Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySessionId }) }\n";
+    ps += L"$explorerSeen = Test-HasExplorer\n\n";
 
     ps += L"function Test-IsShellPackage([string]$pfn, [string]$name) {\n";
     ps += L"    $patterns = @('MicrosoftWindows.Client.*', 'Microsoft.Windows.ShellExperienceHost*', 'Microsoft.Windows.StartMenuExperienceHost*', 'Microsoft.Windows.FileExplorer*')\n";
@@ -357,6 +357,7 @@ std::wstring PostLogonAppsMutator::BuildPostLogonScript(
     ps += L"                }\n";
     ps += L"            }\n";
     ps += L"        }\n";
+    ps += L"        if (-not $explorerSeen) { $explorerSeen = Test-HasExplorer }\n";
     ps += L"        foreach ($pkg in $deferredShell) {\n";
     ps += L"            $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'\n";
     ps += L"            if (Test-Path $manifest) {\n";
@@ -368,26 +369,48 @@ std::wstring PostLogonAppsMutator::BuildPostLogonScript(
     ps += L"            }\n";
     ps += L"        }\n";
     ps += L"    } else {\n";
-    // Standard-user path: SystemApps + InboxApplications + THIS user's own AppxAllUserStore\<curSid> (never other users' apps)
+    // Standard-user path: SystemApps + InboxApplications + THIS user's own AppxAllUserStore\<curSid>,
+    // also deferring shell packages until last for parity with the admin path.
+    ps += L"        $deferredStdShell = New-Object 'System.Collections.Generic.List[object]'\n";
     ps += L"        $sysApps = Join-Path $env:SystemRoot 'SystemApps'\n";
     ps += L"        Get-ChildItem -Path $sysApps -Directory -ErrorAction SilentlyContinue | ForEach-Object {\n";
     ps += L"            if (-not (Test-AppSelected $_.Name $_.Name)) { return }\n";
     ps += L"            $manifest = Join-Path $_.FullName 'AppxManifest.xml'\n";
-    ps += L"            if (Test-Path $manifest) { Invoke-RegisterManifest $manifest $_.Name }\n";
+    ps += L"            if (-not (Test-Path $manifest)) { return }\n";
+    ps += L"            if (Test-IsShellPackage $_.Name $_.Name) {\n";
+    ps += L"                [void]$deferredStdShell.Add(@{ Manifest = $manifest; Label = $_.Name })\n";
+    ps += L"            } else {\n";
+    ps += L"                Invoke-RegisterManifest $manifest $_.Name\n";
+    ps += L"            }\n";
     ps += L"        }\n";
     ps += L"        $inboxKey = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\InboxApplications'\n";
     ps += L"        Get-ChildItem -Path $inboxKey -ErrorAction SilentlyContinue | ForEach-Object {\n";
     ps += L"            if (-not (Test-AppSelected $_.PSChildName $_.PSChildName)) { return }\n";
     ps += L"            $m = (Get-ItemProperty -Path $_.PSPath -ErrorAction SilentlyContinue).Path\n";
-    ps += L"            if ($m -and (Test-Path $m)) { Invoke-RegisterManifest $m $_.PSChildName }\n";
+    ps += L"            if (-not ($m -and (Test-Path $m))) { return }\n";
+    ps += L"            if (Test-IsShellPackage $_.PSChildName $_.PSChildName) {\n";
+    ps += L"                [void]$deferredStdShell.Add(@{ Manifest = $m; Label = $_.PSChildName })\n";
+    ps += L"            } else {\n";
+    ps += L"                Invoke-RegisterManifest $m $_.PSChildName\n";
+    ps += L"            }\n";
     ps += L"        }\n";
     ps += L"        foreach ($fullName in $userOwnedFullNames) {\n";
     ps += L"            $parts = $fullName -split '_'\n";
     ps += L"            if ($parts.Count -ge 2) {\n";
     ps += L"                $pfn = \"$($parts[0])_$($parts[-1])\"\n";
     ps += L"                if (-not (Test-AppSelected $pfn $parts[0])) { continue }\n";
-    ps += L"                Invoke-RegisterFamily $pfn\n";
+    ps += L"                if (Test-IsShellPackage $pfn $parts[0]) {\n";
+    ps += L"                    [void]$deferredStdShell.Add(@{ Family = $pfn; Label = $pfn })\n";
+    ps += L"                } else {\n";
+    ps += L"                    Invoke-RegisterFamily $pfn\n";
+    ps += L"                }\n";
     ps += L"            }\n";
+    ps += L"        }\n";
+    ps += L"        if (-not $explorerSeen) { $explorerSeen = Test-HasExplorer }\n";
+    ps += L"        foreach ($item in $deferredStdShell) {\n";
+    ps += L"            Write-Log \"Registering shell package: $($item.Label)\"\n";
+    ps += L"            if ($item.Manifest) { Invoke-RegisterManifest $item.Manifest $item.Label }\n";
+    ps += L"            elseif ($item.Family) { Invoke-RegisterFamily $item.Family }\n";
     ps += L"        }\n";
     ps += L"    }\n";
     ps += L"} catch {\n";
@@ -417,20 +440,26 @@ std::wstring PostLogonAppsMutator::BuildPostLogonScript(
     ps += L"    } catch {\n";
     ps += L"        Write-Log \"FAIL updating post-logon state: $($_.Exception.Message)\"\n";
     ps += L"    }\n";
-    // Ensure desktop shell (explorer.exe) is running ONLY on standard Explorer desktops
-    // (skipping custom Winlogon\Shell, kiosks, RemoteApp, and fast narrow runs where Windows
-    // may still be starting Explorer). For elevated admins, launch strictly via an ephemeral
-    // TASK_RUNLEVEL_LUA (RunLevel=0) task for a genuine non-elevated Medium-IL token — NEVER
-    // fall back to launching explorer.exe directly from the elevated PowerShell process.
+    // Relaunch explorer.exe ONLY if:
+    //  - Standard Winlogon\Shell is explorer.exe and session is not RemoteApp
+    //  - Explorer WAS observed running during this script (excludes kiosks / Assigned Access /
+    //    Shell Launcher / sessions where Windows hasn't started the first Explorer yet)
+    //  - Explorer remains absent after polling 12s (giving Windows AutoRestartShell time first)
+    // For elevated admins, launches strictly via an ephemeral LUA (RunLevel=0) task with
+    // Priority=4 (Normal) and ExecutionTimeLimit='PT0S' (no 72h limit) — zero elevated fallback.
     ps += L"    try {\n";
     ps += L"        $hklmShell = (Get-ItemProperty -Path 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name 'Shell' -ErrorAction SilentlyContinue).Shell\n";
     ps += L"        $hkcuShell = (Get-ItemProperty -Path 'HKCU:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon' -Name 'Shell' -ErrorAction SilentlyContinue).Shell\n";
     ps += L"        $isStandardShell = ($hklmShell -and $hklmShell.Trim().Equals('explorer.exe', [StringComparison]::OrdinalIgnoreCase)) -and ([string]::IsNullOrWhiteSpace($hkcuShell) -or $hkcuShell.Trim().Equals('explorer.exe', [StringComparison]::OrdinalIgnoreCase))\n";
     ps += L"        $isRemoteApp = [bool](Get-Process -Name rdpinit -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySessionId })\n";
-    ps += L"        $elapsedSec = ([DateTime]::UtcNow - $scriptStartUtc).TotalSeconds\n";
-    ps += L"        $shouldCheckExplorer = $isStandardShell -and (-not $isRemoteApp) -and ($explorerAtStart -or ($registered -gt 0 -and $elapsedSec -ge 8))\n";
-    ps += L"        if ($shouldCheckExplorer) {\n";
-    ps += L"            $hasExplorer = [bool](Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySessionId })\n";
+    ps += L"        if ($isStandardShell -and (-not $isRemoteApp) -and $explorerSeen) {\n";
+    ps += L"            $hasExplorer = Test-HasExplorer\n";
+    ps += L"            if (-not $hasExplorer) {\n";
+    ps += L"                for ($w = 0; $w -lt 12; $w++) {\n";
+    ps += L"                    Start-Sleep -Seconds 1\n";
+    ps += L"                    if (Test-HasExplorer) { $hasExplorer = $true; break }\n";
+    ps += L"                }\n";
+    ps += L"            }\n";
     ps += L"            if (-not $hasExplorer) {\n";
     ps += L"                $explorerExe = Join-Path $env:SystemRoot 'explorer.exe'\n";
     ps += L"                if ($isAdmin) {\n";
@@ -442,6 +471,8 @@ std::wstring PostLogonAppsMutator::BuildPostLogonScript(
     ps += L"                    $td.Principal.LogonType = 3\n";
     ps += L"                    $td.Principal.RunLevel = 0\n";
     ps += L"                    $td.Settings.Hidden = $true\n";
+    ps += L"                    $td.Settings.Priority = 4\n";
+    ps += L"                    $td.Settings.ExecutionTimeLimit = 'PT0S'\n";
     ps += L"                    $td.Settings.DisallowStartIfOnBatteries = $false\n";
     ps += L"                    $td.Settings.StopIfGoingOnBatteries = $false\n";
     ps += L"                    $act = $td.Actions.Create(0)\n";
@@ -454,7 +485,7 @@ std::wstring PostLogonAppsMutator::BuildPostLogonScript(
     ps += L"                    } finally {\n";
     ps += L"                        try { $rootFolder.DeleteTask($tmpTaskName, 0) } catch {}\n";
     ps += L"                    }\n";
-    ps += L"                    Write-Log \"Triggered non-elevated (LUA) explorer.exe for session $mySessionId.\"\n";
+    ps += L"                    Write-Log \"Triggered non-elevated (LUA, Normal priority) explorer.exe for session $mySessionId.\"\n";
     ps += L"                } else {\n";
     ps += L"                    Start-Process -FilePath $explorerExe -ErrorAction SilentlyContinue\n";
     ps += L"                    Write-Log \"Launched standard-user explorer.exe for session $mySessionId.\"\n";

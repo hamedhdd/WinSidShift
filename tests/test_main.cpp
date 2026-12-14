@@ -713,6 +713,10 @@ void TestPostLogonAppsScriptBuilder() {
     EXPECT_TRUE(defaultScript.find(L"} finally {") != std::wstring::npos);
     EXPECT_TRUE(defaultScript.find(L"PostLogonAttemptVer") != std::wstring::npos);
     EXPECT_TRUE(defaultScript.find(L"$td.Principal.RunLevel = 0") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"$td.Settings.Priority = 4") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"$td.Settings.ExecutionTimeLimit = 'PT0S'") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"$explorerSeen") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"$deferredStdShell") != std::wstring::npos);
     EXPECT_TRUE(defaultScript.find(L"Winlogon") != std::wstring::npos);
     EXPECT_TRUE(defaultScript.find(L"Test-IsShellPackage") != std::wstring::npos);
     // Must NEVER use restricted SAFER runas or fall back to elevated Start-Process explorer.exe

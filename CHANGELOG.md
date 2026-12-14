@@ -3,6 +3,14 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.9] - 2026-12-14
+
+### Fixed
+- **Normal Priority & Unlimited Lifetime on Ephemeral LUA Explorer Task**: Set `$td.Settings.Priority = 4` (Normal, base priority 8 instead of below-normal 7) and `$td.Settings.ExecutionTimeLimit = 'PT0S'` (disabling the 72-hour task kill limit) on `WinSidShift_StartExplorer_<session>`.
+- **12-Second `AutoRestartShell` Poll Window**: Waits up to 12 seconds (polling every 1s) before relaunching `explorer.exe` so Windows' own `AutoRestartShell` completes first without creating stray File Explorer windows.
+- **Strictly `$explorerSeen`-Gated Relaunch**: Replaced the 8-second heuristic with checking `$explorerSeen` at script start and right before shell-package registration, avoiding races on slow first logons and naturally skipping Assigned Access / Shell Launcher kiosks.
+- **Standard-User Shell Package Deferral**: Deferred `MicrosoftWindows.Client.*` / `ShellExperienceHost` / `StartMenuExperienceHost` / `FileExplorer` registrations until last on the standard-user path for parity with the admin path.
+
 ## [0.5.8] - 2026-12-14
 
 ### Security
