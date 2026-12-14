@@ -3,6 +3,16 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1] - 2026-12-14
+
+### Fixed
+- **Per-User Scoped App Repair (Medium)**: `PostLogonAppsMutator` now embeds `oldMachineSid` and `newMachineSid` into `postlogon.ps1`, derives the logged-on user's pre-change SID, skips `IsFramework` and `IsResourcePackage` packages, and re-registers **only** `SystemApps` plus packages owned by that user (`PackageUserInformation` / `AppxAllUserStore\<curSid>`) rather than installing every user's apps for everyone.
+- **Auto-Expiring Post-Logon Task (Low)**: Added a 30-day `EndBoundary` and `DeleteExpiredTaskAfter("PT0S")` to `\WinSidShift_PostLogon` so the task deletes itself automatically instead of persisting indefinitely (and documented `/RMT` vs `/RMTNOW` cleanup behavior).
+- **`/RESETAPPS=` Reset Behavior (Low)**: Explicit `/RESETAPPS=` / `/RESETAPPSFILE=` now invokes `Reset-AppxPackage` on matching packages (admin sessions on Win11) in addition to re-registering, matching CLI help and `README.md`.
+- **Post-Logon Failure Counting & Retries (Low)**: `postlogon.ps1` now catches registration errors with `-ErrorAction Stop`, treats `0x80073D02` (resources in use) as already active, logs real failures, and retries up to 3 logons before writing `PostLogonVersion`.
+- **Closed NTFS Read-to-Write Race Window (Low)**: `NtfsAclMutator` now includes `READ_CONTROL` on the write reopen and re-reads/rewrites the Security Descriptor on the write handle before calling `SetKernelObjectSecurity`.
+- **`WSearch` Trigger-Restart Guard & Search Reset Logging (Nit)**: Wrapped `WSearch` stop in an RAII `ScopedSearchServicePause` guard that temporarily sets `SERVICE_DISABLED` during the registry walk and restores its original start type afterward; logged errors if `HKLM\SOFTWARE\Microsoft\Windows Search` fails to open.
+
 ## [0.5.0] - 2026-12-14
 
 ### Added

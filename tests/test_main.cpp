@@ -613,13 +613,30 @@ void TestPostLogonAppsScriptBuilder() {
     EXPECT_TRUE(tokens[1] == L"-calc.exe");
     EXPECT_TRUE(tokens[2] == L"-*Xbox*");
 
-    const std::wstring script = PostLogonAppsMutator::BuildPostLogonScript(
-        L"2026-12-14T09:22:14Z", true, L"*SecHealth*;-*Xbox*");
-    EXPECT_TRUE(script.find(L"$targetVer = '2026-12-14T092214Z'") != std::wstring::npos);
-    EXPECT_TRUE(script.find(L"$doReset = $true") != std::wstring::npos);
-    EXPECT_TRUE(script.find(L"'*SecHealth*'") != std::wstring::npos);
-    EXPECT_TRUE(script.find(L"'*Xbox*'") != std::wstring::npos);
-    EXPECT_TRUE(script.find(L"Add-AppxPackage -DisableDevelopmentMode -Register") != std::wstring::npos);
+    // 1. Default mode: re-register only ($doReset = $false), scoped to oldMachineSid -> newMachineSid, skips IsFramework
+    const std::wstring defaultScript = PostLogonAppsMutator::BuildPostLogonScript(
+        L"2026-12-14T09:22:14Z",
+        L"S-1-5-21-111111111-222222222-333333333",
+        L"S-1-5-21-444444444-555555555-666666666",
+        false,
+        L"");
+    EXPECT_TRUE(defaultScript.find(L"$targetVer = '2026-12-14T092214Z'") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"$oldMachineSid = 'S-1-5-21-111111111-222222222-333333333'") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"$newMachineSid = 'S-1-5-21-444444444-555555555-666666666'") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"$doReset = $false") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"$pkg.IsFramework") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"PostLogonAttempts") != std::wstring::npos);
+
+    // 2. Explicit /RESETAPPS= enables $doReset = $true even without /RESETALLAPPS
+    const std::wstring filteredScript = PostLogonAppsMutator::BuildPostLogonScript(
+        L"2026-12-14T09:22:14Z",
+        L"S-1-5-21-111111111-222222222-333333333",
+        L"S-1-5-21-444444444-555555555-666666666",
+        false,
+        L"*SecHealth*;-*Xbox*");
+    EXPECT_TRUE(filteredScript.find(L"$doReset = $true") != std::wstring::npos);
+    EXPECT_TRUE(filteredScript.find(L"'*SecHealth*'") != std::wstring::npos);
+    EXPECT_TRUE(filteredScript.find(L"'*Xbox*'") != std::wstring::npos);
 }
 
 } // namespace

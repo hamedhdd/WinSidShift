@@ -174,18 +174,19 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
         return; // Fast path: no old machine SID found — no write open needed!
     }
 
-    // Phase 2: Reopen ONLY with the exact write access bits required for changed components.
+    // Phase 2: Reopen with READ_CONTROL + exact write access bits, then re-read and
+    // rewrite the SD on the write handle to close any concurrent modification window.
     if (!ctx.config.dryRun) {
         readGuard.reset();
 
-        DWORD writeDesired = 0;
+        DWORD writeDesired = READ_CONTROL;
         if ((rewritten.changedInfo & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION)) != 0) {
             writeDesired |= WRITE_OWNER;
         }
         if ((rewritten.changedInfo & DACL_SECURITY_INFORMATION) != 0) {
             writeDesired |= WRITE_DAC;
         }
-        if ((rewritten.changedInfo & SACL_SECURITY_INFORMATION) != 0) {
+        if (hasSaclAccess || (rewritten.changedInfo & SACL_SECURITY_INFORMATION) != 0) {
             writeDesired |= ACCESS_SYSTEM_SECURITY;
         }
 
@@ -203,7 +204,35 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
         }
         UniqueHandle writeGuard(rawWrite);
 
-        if (!::SetKernelObjectSecurity(writeGuard.get(), rewritten.changedInfo, rewritten.selfRelativeSd.data())) {
+        // Re-read SD on the write handle so any ACL change made between opens is preserved
+        DWORD freshSize = 0;
+        ::GetKernelObjectSecurity(writeGuard.get(), reqInfo, nullptr, 0, &freshSize);
+        if (freshSize == 0) {
+            const DWORD err = ::GetLastError();
+            ctx.logger.Error(L"GetKernelObjectSecurity re-read size failed (error " + std::to_wstring(err) + L"): " + fullPath);
+            ++ctx.stats.errorsEncountered;
+            return;
+        }
+        std::vector<std::uint8_t> freshBuf(freshSize);
+        if (!::GetKernelObjectSecurity(writeGuard.get(), reqInfo, freshBuf.data(), freshSize, &freshSize)) {
+            const DWORD err = ::GetLastError();
+            ctx.logger.Error(L"GetKernelObjectSecurity re-read failed (error " + std::to_wstring(err) + L"): " + fullPath);
+            ++ctx.stats.errorsEncountered;
+            return;
+        }
+
+        auto freshRewritten = SecurityDescriptorRewriter::Rewrite(
+            freshBuf.data(), ctx.oldMachineSid, ctx.newMachineSid);
+        if (!freshRewritten.ok) {
+            ctx.logger.Error(L"SecurityDescriptorRewriter failed on re-read: " + fullPath);
+            ++ctx.stats.errorsEncountered;
+            return;
+        }
+        if (!freshRewritten.modified) {
+            return;
+        }
+
+        if (!::SetKernelObjectSecurity(writeGuard.get(), freshRewritten.changedInfo, freshRewritten.selfRelativeSd.data())) {
             const DWORD err = ::GetLastError();
             ctx.logger.Error(L"SetKernelObjectSecurity failed (error " + std::to_wstring(err) + L"): " + fullPath);
             ++ctx.stats.errorsEncountered;

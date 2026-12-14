@@ -3,13 +3,15 @@
 #include "core/Interfaces.hpp"
 
 #include <string>
+#include <vector>
 
 namespace winsidshift {
 
-// Registers a per-user logon Scheduled Task (\WinSidShift_PostLogon) that runs once
-// per user on first logon after a SID change (unless /NPP is set) to re-register
-// Windows Security Center (Microsoft.SecHealthUI) and Store/UWP/Inbox apps for the
-// user's new SID. Supports /RESETALLAPPS, /RESETAPPS=<list>, and /RESETAPPSFILE=<file>.
+// Registers an auto-expiring (30-day) per-user logon Scheduled Task (\WinSidShift_PostLogon)
+// that runs once per user on first logon after a SID change (unless /NPP is set) to
+// re-register Windows Security Center (Microsoft.SecHealthUI) and ONLY that user's own
+// Store/UWP/Inbox apps for their new SID (skipping IsFramework packages).
+// Supports /RESETALLAPPS, /RESETAPPS=<list>, and /RESETAPPSFILE=<file>.
 class PostLogonAppsMutator final : public ISystemMutator {
 public:
     std::wstring Name() const override { return L"Post-Logon UWP / Store App Repair Scheduler"; }
@@ -22,6 +24,8 @@ public:
     // Pure unit-testable builder for the PowerShell post-logon repair script.
     static std::wstring BuildPostLogonScript(
         const std::wstring& versionTag,
+        const std::wstring& oldMachineSid,
+        const std::wstring& newMachineSid,
         bool resetAllApps,
         const std::wstring& resetAppsFilter);
 

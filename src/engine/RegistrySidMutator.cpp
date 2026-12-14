@@ -392,37 +392,83 @@ bool FileExists(const std::wstring& path) {
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-// Stops Windows Search (WSearch) before registry mutation so it releases locks on
-// HKLM\SOFTWARE\Microsoft\Windows Search\Gather\...\Sites\{<SID>} and UninstalledStoreApps\<SID>.
-void StopWindowsSearchService(ILogger& logger) {
-    UniqueScHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
-    if (!scm) {
-        return;
-    }
-    UniqueScHandle svc(::OpenServiceW(scm.get(), L"WSearch", SERVICE_QUERY_STATUS | SERVICE_STOP));
-    if (!svc) {
-        return;
-    }
-    SERVICE_STATUS status{};
-    if (!::QueryServiceStatus(svc.get(), &status) || status.dwCurrentState == SERVICE_STOPPED) {
-        return;
-    }
-
-    logger.Info(L"Stopping Windows Search (WSearch) service to unlock Search registry keys...");
-    if (status.dwCurrentState != SERVICE_STOP_PENDING) {
-        ::ControlService(svc.get(), SERVICE_CONTROL_STOP, &status);
-    }
-
-    // Wait up to 15 seconds for WSearch to stop cleanly
-    for (int i = 0; i < 30; ++i) {
-        ::Sleep(500);
-        if (!::QueryServiceStatus(svc.get(), &status) || status.dwCurrentState == SERVICE_STOPPED) {
-            logger.Info(L"Windows Search (WSearch) service stopped.");
+// RAII guard that temporarily disables and stops Windows Search (WSearch) during the
+// registry walk so service triggers cannot restart it mid-walk and re-lock Search keys.
+class ScopedSearchServicePause {
+public:
+    explicit ScopedSearchServicePause(ILogger& logger) : logger_(logger) {
+        UniqueScHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+        if (!scm) {
             return;
         }
+        UniqueScHandle svc(::OpenServiceW(
+            scm.get(), L"WSearch",
+            SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_STOP));
+        if (!svc) {
+            return;
+        }
+
+        // Save original start type and temporarily set SERVICE_DISABLED to block trigger-restart
+        DWORD needed = 0;
+        ::QueryServiceConfigW(svc.get(), nullptr, 0, &needed);
+        if (needed > 0) {
+            std::vector<std::uint8_t> buf(needed);
+            auto* cfg = reinterpret_cast<LPQUERY_SERVICE_CONFIGW>(buf.data());
+            if (::QueryServiceConfigW(svc.get(), cfg, needed, &needed) &&
+                cfg->dwStartType != SERVICE_DISABLED) {
+                origStartType_ = cfg->dwStartType;
+                if (::ChangeServiceConfigW(svc.get(), SERVICE_NO_CHANGE, SERVICE_DISABLED,
+                                           SERVICE_NO_CHANGE, nullptr, nullptr, nullptr,
+                                           nullptr, nullptr, nullptr, nullptr)) {
+                    disabledTemporarily_ = true;
+                }
+            }
+        }
+
+        SERVICE_STATUS status{};
+        if (!::QueryServiceStatus(svc.get(), &status) || status.dwCurrentState == SERVICE_STOPPED) {
+            return;
+        }
+
+        logger_.Info(L"Stopping Windows Search (WSearch) service to unlock Search registry keys...");
+        if (status.dwCurrentState != SERVICE_STOP_PENDING) {
+            ::ControlService(svc.get(), SERVICE_CONTROL_STOP, &status);
+        }
+
+        for (int i = 0; i < 30; ++i) {
+            ::Sleep(500);
+            if (!::QueryServiceStatus(svc.get(), &status) || status.dwCurrentState == SERVICE_STOPPED) {
+                logger_.Info(L"Windows Search (WSearch) service stopped.");
+                return;
+            }
+        }
+        logger_.Warn(L"Windows Search (WSearch) did not stop within 15s; continuing.");
     }
-    logger.Warn(L"Windows Search (WSearch) did not stop within 15s; continuing.");
-}
+
+    ~ScopedSearchServicePause() {
+        if (!disabledTemporarily_) {
+            return;
+        }
+        UniqueScHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+        if (!scm) {
+            return;
+        }
+        UniqueScHandle svc(::OpenServiceW(scm.get(), L"WSearch", SERVICE_CHANGE_CONFIG));
+        if (svc) {
+            ::ChangeServiceConfigW(svc.get(), SERVICE_NO_CHANGE, origStartType_,
+                                   SERVICE_NO_CHANGE, nullptr, nullptr, nullptr,
+                                   nullptr, nullptr, nullptr, nullptr);
+        }
+    }
+
+    ScopedSearchServicePause(const ScopedSearchServicePause&) = delete;
+    ScopedSearchServicePause& operator=(const ScopedSearchServicePause&) = delete;
+
+private:
+    ILogger& logger_;
+    DWORD origStartType_ = SERVICE_AUTO_START;
+    bool disabledTemporarily_ = false;
+};
 
 } // namespace
 
@@ -532,8 +578,9 @@ ExitCode RegistrySidMutator::Execute(MutationContext& ctx) {
     ctx.logger.Info(L"Starting Registry & SAM/SECURITY SID phase" +
                     std::wstring(ctx.config.dryRun ? L" [DRY-RUN]" : L"") + L"...");
 
+    std::optional<ScopedSearchServicePause> searchPause;
     if (!ctx.config.dryRun) {
-        StopWindowsSearchService(ctx.logger);
+        searchPause.emplace(ctx.logger);
     }
 
     // Collect local user profile paths BEFORE HKLM\SOFTWARE renames ProfileList\<oldSid> subkeys

@@ -749,17 +749,26 @@ ExitCode IdentifiersMutator::Execute(MutationContext& ctx) {
             ++ctx.stats.identifiersReset;
         } else {
             HKEY rawSearch = nullptr;
-            if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Search", 0,
-                                KEY_WRITE | KEY_WOW64_64KEY, &rawSearch) == ERROR_SUCCESS) {
+            const LONG openSt = ::RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Search", 0,
+                                                KEY_WRITE | KEY_WOW64_64KEY, &rawSearch);
+            if (openSt == ERROR_SUCCESS && rawSearch != nullptr) {
                 UniqueRegKey searchGuard(rawSearch);
                 const DWORD zero = 0;
-                if (::RegSetValueExW(searchGuard.get(), L"SetupCompletedSuccessfully", 0, REG_DWORD,
-                                     reinterpret_cast<const BYTE*>(&zero), sizeof(DWORD)) == ERROR_SUCCESS) {
+                const LONG setSt = ::RegSetValueExW(searchGuard.get(), L"SetupCompletedSuccessfully", 0, REG_DWORD,
+                                                    reinterpret_cast<const BYTE*>(&zero), sizeof(DWORD));
+                if (setSt == ERROR_SUCCESS) {
                     ++ctx.stats.identifiersReset;
                 } else {
-                    ctx.logger.Error(L"Failed to set Windows Search\\SetupCompletedSuccessfully=0.");
+                    ctx.logger.Error(L"Failed to set Windows Search\\SetupCompletedSuccessfully=0 (error " +
+                                     std::to_wstring(setSt) + L").");
                     ++ctx.stats.errorsEncountered;
                 }
+            } else if (openSt == ERROR_FILE_NOT_FOUND) {
+                ctx.logger.Info(L"HKLM\\SOFTWARE\\Microsoft\\Windows Search key not present; skipping Search reset.");
+            } else {
+                ctx.logger.Error(L"Failed to open HKLM\\SOFTWARE\\Microsoft\\Windows Search for reset (error " +
+                                 std::to_wstring(openSt) + L").");
+                ++ctx.stats.errorsEncountered;
             }
         }
     }

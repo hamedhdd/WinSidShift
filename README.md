@@ -25,7 +25,7 @@ A standalone native C++20 (Win32) Windows Machine SID and post-clone identity ch
   - **NTFS Permissions**: Iterative DFS over local fixed ACL-capable drives (filtered by `/D=`), using **read-before-write** (`READ_CONTROL` first, reopening for write only on the ~2–3% of objects containing the old SID), skipping only name-surrogate reparse points (`IsReparseTagNameSurrogate`: junctions/symlinks/mount points) while descending into OneDrive/cloud and deduplicated folders, skipping kernel-locked root files (`pagefile.sys`, `swapfile.sys`, `hiberfil.sys`, `DumpStack.log.tmp`) and Defender tamper-protected paths, and using non-propagating `GetKernelObjectSecurity`/`SetKernelObjectSecurity` (`FILE_FLAG_BACKUP_SEMANTICS`).
   - **Computer Name & Description**: Updates DNS hostname, NetBIOS name, `Tcpip\Parameters`, and `LanmanServer` comment (`/COMPNAME=`, `/COMPDESCR=`, `/CNMF=`, with `?` random hex and `*` MAC address expansion).
   - **Machine Identifiers & Search**: Resets `MachineGuid` (`/NMG`), SQM `MachineId` (`/NMID`), WSUS `SusClientId` (`/NW`), DHCPv6 `Dhcpv6DUID` (`/NDUID`), MSDTC CID via a self-verifying one-time boot-triggered `NT AUTHORITY\SYSTEM` scheduled task (`\WinSidShift_ResetMSDTC`, removed on `/REVERT`, skip `/NCID`), IdentityCRL Device ID (`/NDI`), optional Global Device ID (`/GDID` / `/NGDID`), and stops `WSearch` + resets Windows Search index (`SetupCompletedSuccessfully=0`, skip `/NRS`).
-  - **Post-Logon UWP / Store App & Windows Security Center Repair**: Registers `\WinSidShift_PostLogon` (`TASK_TRIGGER_LOGON`, `BUILTIN\Users`) to automatically re-register Windows Security (`Microsoft.SecHealthUI`) and Store/Modern apps once per user at first logon (supports `/NPP`, `/RESETALLAPPS`, `/RESETAPPS=`, `/RESETAPPSFILE=`).
+  - **Post-Logon UWP / Store App & Windows Security Center Repair**: Registers an auto-expiring (30-day) per-user logon task `\WinSidShift_PostLogon` (`BUILTIN\Users`, `DeleteExpiredTaskAfter=PT0S`) to re-register Windows Security (`Microsoft.SecHealthUI`) and **only that user's own pre-change Store/Modern apps** (skipping `IsFramework` and other users' apps), retrying up to 3 logons on failure (supports `/NPP`, `/RESETALLAPPS`, `/RESETAPPS=`, `/RESETAPPSFILE=`).
 - **Temporary `LocalSystem` Service & Logon Banner**:
   - Installs a quoted temporary service (`WinSidShiftSvc`), activates the logon-screen warning banner (`LegalNoticeCaption` / `LegalNoticeText`), logs off interactive sessions, runs mutations as `NT AUTHORITY\SYSTEM`, restores the banner, removes the service, and triggers `/R` (reboot) or `/S` (shutdown).
 - **Recovery & Audit**:
@@ -72,13 +72,13 @@ sidshift64 [options]
 | `/GDID` / `/NGDID` | Force or skip Global Device ID reset |
 | `/NRS` | Do not reset Windows Search index |
 | `/NPP` | Skip post-logon UWP / Store app re-registration |
-| `/RESETALLAPPS` | Reset & re-register all Store/Modern apps at first logon |
-| `/RESETAPPS=<list>` | `;`-separated PackageFamilyNames (`*` wildcard, leading `-` excludes) |
+| `/RESETALLAPPS` | Reset (elevated admin sessions on Windows 11) & re-register all of each user's Store/Modern apps at first logon |
+| `/RESETAPPS=<list>` | Reset (admin-only on Win11) & re-register matching PackageFamilyNames (`*` wildcard, leading `-` excludes) |
 | `/RESETAPPSFILE=<file>` | Same filter list as `/RESETAPPS=`, one entry per line |
 | `/REVERT` | Revert to the previous SID using saved `HKLM\SOFTWARE\WinSidShift` state (warns instead of blocking on Defender) |
 | `/REPEAT` | Re-run the previous SID change with the saved old/new SIDs |
 | `/CLEARMSG` | Clear/restore the logon-screen warning banner |
-| `/RMT` / `/RMTNOW` | Remove `HKLM\SOFTWARE\WinSidShift` traces after completion or immediately |
+| `/RMT` / `/RMTNOW` | Remove `HKLM\SOFTWARE\WinSidShift` traces after completion (`/RMT` keeps `\WinSidShift_PostLogon` active until its 30-day expiry unless `/NPP` is set; `/RMTNOW` immediately deletes both state and `\WinSidShift_PostLogon`) |
 | `/FF` | Bypass non-BitLocker safety checks (not recommended) |
 
 ### Exit Codes

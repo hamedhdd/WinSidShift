@@ -399,7 +399,7 @@ std::optional<std::wstring> CliParser::LookupNameInMapFile(
 
 std::wstring CliParser::GetHelpText() {
     return
-        L"WinSidShift 0.5.0 (x64) - Windows Machine SID & Identity Changer\n"
+        L"WinSidShift 0.5.1 (x64) - Windows Machine SID & Identity Changer\n"
         L"Usage: sidshift64 [options]\n\n"
         L"Main options:\n"
         L"  /COMPNAME=<name>      New computer name ('?' = random hex, '*' = MAC hex)\n"
@@ -423,8 +423,8 @@ std::wstring CliParser::GetHelpText() {
         L"  /GDID / /NGDID        Force or skip Global Device ID reset\n"
         L"  /NRS                  Do not reset Windows Search index\n"
         L"  /NPP                  Skip post-logon UWP/Store app re-registration\n"
-        L"  /RESETALLAPPS         Reset & re-register all Store/Modern apps at first logon\n"
-        L"  /RESETAPPS=<list>     ;-separated PackageFamilyNames (* wildcard, - excludes)\n"
+        L"  /RESETALLAPPS         Reset (admin-only on Win11) & re-register all user Store/Modern apps\n"
+        L"  /RESETAPPS=<list>     Reset (admin-only) & re-register matching PackageFamilyNames (* wildcard, - excludes)\n"
         L"  /RESETAPPSFILE=<file> Same list as /RESETAPPS, one entry per line\n\n"
         L"Recovery & maintenance switches:\n"
         L"  /REVERT               Restore the previous SID after a completed/interrupted run\n"
