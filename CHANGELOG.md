@@ -3,6 +3,12 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.7] - 2026-12-14
+
+### Fixed
+- **Automatic First-Logon Desktop Shell Recovery (`explorer.exe`)**: `postlogon.ps1` now checks in its `finally` block whether `explorer.exe` is running in the user's session after UWP/Shell app re-registration completes; if `explorer.exe` exited during first-logon shell package repair, it automatically launches `explorer.exe` at Medium Integrity Level (`runas /trustlevel:0x20000`, with direct fallback) so the desktop loads without requiring Task Manager.
+- **Backup-Privilege Registry Key Rename (0-Error Windows Search)**: `RenameKeyWithBackupPrivilege` now falls back to opening the child key with `REG_OPTION_BACKUP_RESTORE` and calling `RegRenameKey(hChild, nullptr, newName)` when `RegRenameKey(parent, oldName, newName)` returns `ERROR_ACCESS_DENIED`, resolving the remaining 3 `Windows Search` (`TrustedInstaller`/`NT SERVICE\WSearch`) key rename errors.
+
 ## [0.5.6] - 2026-12-14
 
 ### Fixed

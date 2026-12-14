@@ -638,6 +638,33 @@ struct SafeRenameOutcome {
     std::wstring preservedBackupName;
 };
 
+// Attempts RegRenameKey(parent, oldName, newName), falling back to opening oldName with
+// REG_OPTION_BACKUP_RESTORE (honoring SeBackupPrivilege/SeRestorePrivilege) and calling
+// RegRenameKey(hChild, nullptr, newName) so TrustedInstaller / NT SERVICE\WSearch keys
+// that omit DELETE for SYSTEM rename cleanly without error 5.
+LONG RenameKeyWithBackupPrivilege(
+    HKEY parent,
+    const std::wstring& oldName,
+    const std::wstring& newName) {
+    const LONG fastSt = ::RegRenameKey(parent, oldName.c_str(), newName.c_str());
+    if (fastSt != ERROR_ACCESS_DENIED) {
+        return fastSt;
+    }
+
+    HKEY rawChild = nullptr;
+    const LONG openSt = ::RegOpenKeyExW(
+        parent,
+        oldName.c_str(),
+        REG_OPTION_BACKUP_RESTORE,
+        KEY_WRITE | DELETE | KEY_WOW64_64KEY,
+        &rawChild);
+    if (openSt != ERROR_SUCCESS || rawChild == nullptr) {
+        return fastSt;
+    }
+    UniqueRegKey childGuard(rawChild);
+    return ::RegRenameKey(childGuard.get(), nullptr, newName.c_str());
+}
+
 // Atomically renames oldName -> newName using RegRenameKey ONLY (preserving all custom
 // security descriptors and NEVER deleting colliding keys).
 // If newName already exists:
@@ -656,7 +683,7 @@ SafeRenameOutcome RenameSubKeySafely(
     SafeRenameOutcome outcome;
 
     if (!SubKeyExists(parent, newName)) {
-        const LONG renSt = ::RegRenameKey(parent, oldName.c_str(), newName.c_str());
+        const LONG renSt = RenameKeyWithBackupPrivilege(parent, oldName, newName);
         if (renSt == ERROR_SUCCESS) {
             outcome.succeeded = true;
         } else {
@@ -675,7 +702,7 @@ SafeRenameOutcome RenameSubKeySafely(
         return outcome;
     }
 
-    const LONG moveAsideSt = ::RegRenameKey(parent, newName.c_str(), backupName.c_str());
+    const LONG moveAsideSt = RenameKeyWithBackupPrivilege(parent, newName, backupName);
     if (moveAsideSt != ERROR_SUCCESS) {
         logger.Error(L"Could not move colliding key aside (error " + std::to_wstring(moveAsideSt) + L"): " +
                      displayPath + L"\\" + newName + L" (both keys left untouched)");
@@ -683,10 +710,10 @@ SafeRenameOutcome RenameSubKeySafely(
         return outcome;
     }
 
-    const LONG renSt = ::RegRenameKey(parent, oldName.c_str(), newName.c_str());
+    const LONG renSt = RenameKeyWithBackupPrivilege(parent, oldName, newName);
     if (renSt != ERROR_SUCCESS) {
         // Atomic rollback: restore colliding key back to newName so zero data is ever lost
-        const LONG rollbackSt = ::RegRenameKey(parent, backupName.c_str(), newName.c_str());
+        const LONG rollbackSt = RenameKeyWithBackupPrivilege(parent, backupName, newName);
         if (rollbackSt != ERROR_SUCCESS) {
             logger.Error(L"RegRenameKey failed (error " + std::to_wstring(renSt) + L") AND rollback of " +
                          backupName + L" failed (error " + std::to_wstring(rollbackSt) + L"): " +

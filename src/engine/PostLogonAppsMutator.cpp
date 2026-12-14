@@ -390,6 +390,27 @@ std::wstring PostLogonAppsMutator::BuildPostLogonScript(
     ps += L"    } catch {\n";
     ps += L"        Write-Log \"FAIL updating post-logon state: $($_.Exception.Message)\"\n";
     ps += L"    }\n";
+    // Ensure desktop shell (explorer.exe) is running in this user's session if first-logon UWP
+    // shell re-registration caused explorer.exe to exit. Launch at Medium IL when elevated.
+    ps += L"    try {\n";
+    ps += L"        $mySessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId\n";
+    ps += L"        $hasExplorer = [bool](Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySessionId })\n";
+    ps += L"        if (-not $hasExplorer) {\n";
+    ps += L"            $explorerExe = Join-Path $env:SystemRoot 'explorer.exe'\n";
+    ps += L"            if ($isAdmin) {\n";
+    ps += L"                $runasExe = Join-Path $env:SystemRoot 'System32\\runas.exe'\n";
+    ps += L"                Start-Process -FilePath $runasExe -ArgumentList \"/trustlevel:0x20000 `\"$explorerExe`\"\" -WindowStyle Hidden -ErrorAction SilentlyContinue\n";
+    ps += L"                Start-Sleep -Seconds 3\n";
+    ps += L"                $hasExplorer = [bool](Get-Process -Name explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $mySessionId })\n";
+    ps += L"            }\n";
+    ps += L"            if (-not $hasExplorer) {\n";
+    ps += L"                Start-Process -FilePath $explorerExe -ErrorAction SilentlyContinue\n";
+    ps += L"            }\n";
+    ps += L"            Write-Log \"Launched explorer.exe for session $mySessionId after post-logon UWP repair.\"\n";
+    ps += L"        }\n";
+    ps += L"    } catch {\n";
+    ps += L"        Write-Log \"WARN could not ensure explorer.exe: $($_.Exception.Message)\"\n";
+    ps += L"    }\n";
     ps += L"}\n";
     return ps;
 }
