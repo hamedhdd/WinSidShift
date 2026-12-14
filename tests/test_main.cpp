@@ -5,6 +5,7 @@
 #include "engine/IdentifiersMutator.hpp"
 #include "engine/NtfsAclMutator.hpp"
 #include "engine/Orchestrator.hpp"
+#include "engine/PostLogonAppsMutator.hpp"
 #include "engine/RegistrySidMutator.hpp"
 #include "engine/SecurityDescriptorRewriter.hpp"
 #include "engine/StateStore.hpp"
@@ -181,6 +182,16 @@ void TestCliParser() {
     auto rMsdtc = CliParser::Parse({ L"/MSDTCRESET" });
     EXPECT_TRUE(rMsdtc.exitCode == ExitCode::Ok && rMsdtc.config.mode == ActionMode::MsdtcReset);
 
+    auto rApps = CliParser::Parse({ L"/NRS", L"/NPP", L"/RESETALLAPPS", L"/RESETAPPS=*SecHealth*;-*Xbox*" });
+    EXPECT_TRUE(rApps.exitCode == ExitCode::Ok);
+    EXPECT_TRUE(rApps.config.skipSearchReset);
+    EXPECT_TRUE(rApps.config.noPostProcessing);
+    EXPECT_TRUE(rApps.config.resetAllApps);
+    EXPECT_TRUE(rApps.config.resetAppsFilter == L"*SecHealth*;-*Xbox*");
+
+    EXPECT_TRUE(CliParser::Parse({ L"/RESETAPPSFILE=C:\\NonExistent_WinSidShift_Apps.txt" }).exitCode ==
+                ExitCode::InvalidResetAppsFile);
+
     std::wstring err, warn;
     EXPECT_TRUE(!CliParser::ValidateComputerName(L"123456789012345", err, warn));
     EXPECT_TRUE(!CliParser::ValidateComputerName(L"-BADNAME", err, warn));
@@ -309,6 +320,13 @@ void TestNtfsHelpersAndIsolatedTree() {
     EXPECT_TRUE(NtfsAclMutator::IsKnownLockedSystemFile(L"C:\\DumpStack.log.tmp"));
     EXPECT_TRUE(!NtfsAclMutator::IsKnownLockedSystemFile(L"C:\\Users\\Alice\\pagefile.sys"));
     EXPECT_TRUE(!NtfsAclMutator::IsKnownLockedSystemFile(L"C:\\normal.txt"));
+
+    // 2b. Defender protected paths
+    EXPECT_TRUE(NtfsAclMutator::IsDefenderProtectedPath(L"\\\\?\\C:\\ProgramData\\Microsoft\\Windows Defender\\Scans\\mpcache.bin"));
+    EXPECT_TRUE(NtfsAclMutator::IsDefenderProtectedPath(L"C:\\Program Files\\Windows Defender\\MsMpEng.exe"));
+    EXPECT_TRUE(NtfsAclMutator::IsDefenderProtectedPath(L"C:\\Program Files (x86)\\Windows Defender"));
+    EXPECT_TRUE(!NtfsAclMutator::IsDefenderProtectedPath(L"C:\\Program Files\\Windows DefenderFake\\app.exe"));
+    EXPECT_TRUE(!NtfsAclMutator::IsDefenderProtectedPath(L"C:\\Users\\hamed\\Documents\\file.txt"));
 
     // 3. Isolated NTFS ACL rewrite
     const fs::path tempDir = fs::temp_directory_path() / L"WinSidShift_NtfsTest_Temp";
@@ -585,6 +603,25 @@ void TestGenerateGuidString() {
     EXPECT_TRUE(IdentifiersMutator::DidMsdtcCidsChange(emptyCids, freshCids));
 }
 
+void TestPostLogonAppsScriptBuilder() {
+    using namespace winsidshift;
+
+    // Injection payload characters (quotes, semicolons inside token, $, parens, spaces) must be stripped
+    const auto tokens = PostLogonAppsMutator::ParseFilterTokens(L"Microsoft.SecHealth*;-'$(calc.exe)';-*Xbox*");
+    EXPECT_TRUE(tokens.size() == 3);
+    EXPECT_TRUE(tokens[0] == L"Microsoft.SecHealth*");
+    EXPECT_TRUE(tokens[1] == L"-calc.exe");
+    EXPECT_TRUE(tokens[2] == L"-*Xbox*");
+
+    const std::wstring script = PostLogonAppsMutator::BuildPostLogonScript(
+        L"2026-12-14T09:22:14Z", true, L"*SecHealth*;-*Xbox*");
+    EXPECT_TRUE(script.find(L"$targetVer = '2026-12-14T092214Z'") != std::wstring::npos);
+    EXPECT_TRUE(script.find(L"$doReset = $true") != std::wstring::npos);
+    EXPECT_TRUE(script.find(L"'*SecHealth*'") != std::wstring::npos);
+    EXPECT_TRUE(script.find(L"'*Xbox*'") != std::wstring::npos);
+    EXPECT_TRUE(script.find(L"Add-AppxPackage -DisableDevelopmentMode -Register") != std::wstring::npos);
+}
+
 } // namespace
 
 int wmain() {
@@ -597,6 +634,7 @@ int wmain() {
     TestLogonBannerCrashSafety();
     TestLogPathSecurity();
     TestGenerateGuidString();
+    TestPostLogonAppsScriptBuilder();
 
     if (g_failures == 0) {
         std::wcout << L"\nALL TESTS PASSED.\n";

@@ -28,7 +28,8 @@ WinSidShift/
 │   │   ├── RegistrySidMutator.hpp              # Recursive registry/SAM/SECURITY mutator
 │   │   ├── NtfsAclMutator.hpp                  # Iterative NTFS security descriptor mutator
 │   │   ├── ComputerNameMutator.hpp             # Hostname/NetBIOS/srvcomment mutator
-│   │   ├── IdentifiersMutator.hpp              # MachineGuid/SQM/WSUS/DUID/MSDTC/DeviceID resetter
+│   │   ├── IdentifiersMutator.hpp              # MachineGuid/SQM/WSUS/DUID/MSDTC/DeviceID/Search resetter
+│   │   ├── PostLogonAppsMutator.hpp            # Per-user logon UWP/Security Center repair task & script generator
 │   │   └── Orchestrator.hpp                    # End-to-end lifecycle & pipeline coordinator
 │   └── service/
 │       ├── LogonBanner.hpp                     # LegalNoticeCaption/LegalNoticeText manager

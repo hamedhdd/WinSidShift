@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(WinSidShift VERSION 0.4.4 LANGUAGES CXX)
+project(WinSidShift VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -56,6 +56,7 @@ add_library(winsidshift_core STATIC
     src/engine/NtfsAclMutator.cpp
     src/engine/ComputerNameMutator.cpp
     src/engine/IdentifiersMutator.cpp
+    src/engine/PostLogonAppsMutator.cpp
     src/engine/Orchestrator.cpp
     src/service/LogonBanner.cpp
     src/service/TempServiceHost.cpp

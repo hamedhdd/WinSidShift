@@ -392,6 +392,38 @@ bool FileExists(const std::wstring& path) {
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
+// Stops Windows Search (WSearch) before registry mutation so it releases locks on
+// HKLM\SOFTWARE\Microsoft\Windows Search\Gather\...\Sites\{<SID>} and UninstalledStoreApps\<SID>.
+void StopWindowsSearchService(ILogger& logger) {
+    UniqueScHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    if (!scm) {
+        return;
+    }
+    UniqueScHandle svc(::OpenServiceW(scm.get(), L"WSearch", SERVICE_QUERY_STATUS | SERVICE_STOP));
+    if (!svc) {
+        return;
+    }
+    SERVICE_STATUS status{};
+    if (!::QueryServiceStatus(svc.get(), &status) || status.dwCurrentState == SERVICE_STOPPED) {
+        return;
+    }
+
+    logger.Info(L"Stopping Windows Search (WSearch) service to unlock Search registry keys...");
+    if (status.dwCurrentState != SERVICE_STOP_PENDING) {
+        ::ControlService(svc.get(), SERVICE_CONTROL_STOP, &status);
+    }
+
+    // Wait up to 15 seconds for WSearch to stop cleanly
+    for (int i = 0; i < 30; ++i) {
+        ::Sleep(500);
+        if (!::QueryServiceStatus(svc.get(), &status) || status.dwCurrentState == SERVICE_STOPPED) {
+            logger.Info(L"Windows Search (WSearch) service stopped.");
+            return;
+        }
+    }
+    logger.Warn(L"Windows Search (WSearch) did not stop within 15s; continuing.");
+}
+
 } // namespace
 
 bool RegistrySidMutator::ShouldRun(const MutationContext& ctx) const {
@@ -499,6 +531,10 @@ void RegistrySidMutator::ProcessKeyTree(
 ExitCode RegistrySidMutator::Execute(MutationContext& ctx) {
     ctx.logger.Info(L"Starting Registry & SAM/SECURITY SID phase" +
                     std::wstring(ctx.config.dryRun ? L" [DRY-RUN]" : L"") + L"...");
+
+    if (!ctx.config.dryRun) {
+        StopWindowsSearchService(ctx.logger);
+    }
 
     // Collect local user profile paths BEFORE HKLM\SOFTWARE renames ProfileList\<oldSid> subkeys
     const auto userProfiles = CollectMachineUserProfiles(ctx.oldMachineSid);

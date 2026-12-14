@@ -159,6 +159,35 @@ CliParseResult CliParser::Parse(const std::vector<std::wstring>& args) {
             cfg.forceGlobalDeviceId = true;
         } else if (key == L"/NGDID") {
             cfg.skipGlobalDeviceId = true;
+        } else if (key == L"/NRS") {
+            cfg.skipSearchReset = true;
+        } else if (key == L"/NPP") {
+            cfg.noPostProcessing = true;
+        } else if (key == L"/RESETALLAPPS") {
+            cfg.resetAllApps = true;
+        } else if (key == L"/RESETAPPS" && eqPos != std::wstring::npos) {
+            if (!cfg.resetAppsFilter.empty()) {
+                cfg.resetAppsFilter.push_back(L';');
+            }
+            cfg.resetAppsFilter += val;
+        } else if (key == L"/RESETAPPSFILE" && eqPos != std::wstring::npos) {
+            std::wifstream appIn(val);
+            if (!appIn.is_open()) {
+                result.exitCode = ExitCode::InvalidResetAppsFile;
+                result.errorMessage = L"Could not open /RESETAPPSFILE: " + val;
+                return result;
+            }
+            std::wstring line;
+            while (std::getline(appIn, line)) {
+                line = Trim(line);
+                if (line.empty() || line[0] == L'#' || line[0] == L';') {
+                    continue;
+                }
+                if (!cfg.resetAppsFilter.empty()) {
+                    cfg.resetAppsFilter.push_back(L';');
+                }
+                cfg.resetAppsFilter += line;
+            }
         } else if (key == L"/REVERT") {
             hasRevert = true;
             cfg.mode = ActionMode::Revert;
@@ -370,7 +399,7 @@ std::optional<std::wstring> CliParser::LookupNameInMapFile(
 
 std::wstring CliParser::GetHelpText() {
     return
-        L"WinSidShift 0.4.4 (x64) - Windows Machine SID & Identity Changer\n"
+        L"WinSidShift 0.5.0 (x64) - Windows Machine SID & Identity Changer\n"
         L"Usage: sidshift64 [options]\n\n"
         L"Main options:\n"
         L"  /COMPNAME=<name>      New computer name ('?' = random hex, '*' = MAC hex)\n"
@@ -384,14 +413,19 @@ std::wstring CliParser::GetHelpText() {
         L"  /NS                   Do not change SID; only set computer name/description\n"
         L"  /DRYRUN               Audit/simulate all changes without modifying the system\n"
         L"  /LOG=<path>           Write interactive/dry-run log to file (service logs to %SystemRoot%\\Logs\\WinSidShift.log)\n\n"
-        L"Identifier switches:\n"
+        L"Identifier & app switches:\n"
         L"  /NMG                  Do not reset MachineGuid\n"
         L"  /NMID                 Do not reset SQM MachineId\n"
         L"  /NW                   Do not reset WSUS SusClientId\n"
         L"  /NDUID                Do not reset DHCPv6 DUID\n"
         L"  /NCID                 Do not reset MSDTC CID\n"
         L"  /NDI                  Do not reset Device ID (IdentityCRL)\n"
-        L"  /GDID / /NGDID        Force or skip Global Device ID reset\n\n"
+        L"  /GDID / /NGDID        Force or skip Global Device ID reset\n"
+        L"  /NRS                  Do not reset Windows Search index\n"
+        L"  /NPP                  Skip post-logon UWP/Store app re-registration\n"
+        L"  /RESETALLAPPS         Reset & re-register all Store/Modern apps at first logon\n"
+        L"  /RESETAPPS=<list>     ;-separated PackageFamilyNames (* wildcard, - excludes)\n"
+        L"  /RESETAPPSFILE=<file> Same list as /RESETAPPS, one entry per line\n\n"
         L"Recovery & maintenance switches:\n"
         L"  /REVERT               Restore the previous SID after a completed/interrupted run\n"
         L"  /REPEAT               Re-run the previous SID change with the saved old/new SIDs\n"

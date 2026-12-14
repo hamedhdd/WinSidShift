@@ -33,20 +33,24 @@ struct Config {
     bool noSidChange = false;       // /NS (computer name only)
     bool removeTracesAfter = false; // /RMT
 
-    // Identifier skip switches
-    bool skipMachineGuid = false;    // /NMG
-    bool skipMachineId = false;      // /NMID
-    bool skipWsusId = false;         // /NW
-    bool skipDhcpv6Duid = false;     // /NDUID
-    bool skipMsdtcCid = false;       // /NCID
-    bool skipDeviceId = false;       // /NDI
+    // Identifier & component skip switches
+    bool skipMachineGuid = false;     // /NMG
+    bool skipMachineId = false;       // /NMID
+    bool skipWsusId = false;          // /NW
+    bool skipDhcpv6Duid = false;      // /NDUID
+    bool skipMsdtcCid = false;        // /NCID
+    bool skipDeviceId = false;        // /NDI
     bool forceGlobalDeviceId = false; // /GDID
     bool skipGlobalDeviceId = false;  // /NGDID
+    bool skipSearchReset = false;     // /NRS
+    bool noPostProcessing = false;    // /NPP (skip post-logon UWP/Store app repair)
+    bool resetAllApps = false;        // /RESETALLAPPS (also Reset-AppxPackage before re-registering)
 
     std::optional<std::wstring> explicitSid;     // /SID=S-1-5-21-...
     std::optional<std::wstring> computerName;    // /COMPNAME=...
     std::optional<std::wstring> computerDescr;   // /COMPDESCR=...
     std::optional<std::wstring> nameMapFile;     // /CNMF=...
+    std::wstring resetAppsFilter;                // /RESETAPPS=a;b;-c or loaded from /RESETAPPSFILE=
     std::wstring drivesFilter;                   // /D=CDE (empty = all local fixed drives)
     std::wstring logFilePath;                    // /LOG=... (optional)
 

@@ -742,6 +742,28 @@ ExitCode IdentifiersMutator::Execute(MutationContext& ctx) {
         }
     }
 
+    // 8. Windows Search index reset (unless /NRS) so Search rebuilds cleanly on first logon
+    if (!ctx.config.skipSearchReset) {
+        ctx.logger.Info(L"Triggering Windows Search index rebuild (SetupCompletedSuccessfully=0)" + tag);
+        if (dry) {
+            ++ctx.stats.identifiersReset;
+        } else {
+            HKEY rawSearch = nullptr;
+            if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows Search", 0,
+                                KEY_WRITE | KEY_WOW64_64KEY, &rawSearch) == ERROR_SUCCESS) {
+                UniqueRegKey searchGuard(rawSearch);
+                const DWORD zero = 0;
+                if (::RegSetValueExW(searchGuard.get(), L"SetupCompletedSuccessfully", 0, REG_DWORD,
+                                     reinterpret_cast<const BYTE*>(&zero), sizeof(DWORD)) == ERROR_SUCCESS) {
+                    ++ctx.stats.identifiersReset;
+                } else {
+                    ctx.logger.Error(L"Failed to set Windows Search\\SetupCompletedSuccessfully=0.");
+                    ++ctx.stats.errorsEncountered;
+                }
+            }
+        }
+    }
+
     return ExitCode::Ok;
 }
 

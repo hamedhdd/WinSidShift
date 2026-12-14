@@ -366,10 +366,15 @@ PreFlightResult AntivirusCheck::Evaluate(const Config& config, ILogger& /*logger
         rtpDisabled);
 
     if (defenderRunning && (!hasRtpFlag || rtpDisabled == 0)) {
-        res.passed = config.dryRun || config.forceUnsupported;
-        res.isWarningOnly = res.passed;
+        // Allow /REVERT to proceed with a warning so users are never locked out of rollback
+        // if Windows Security Center UI is unavailable after a SID change.
+        const bool allowProceed = config.dryRun || config.forceUnsupported || (config.mode == ActionMode::Revert);
+        res.passed = allowProceed;
+        res.isWarningOnly = allowProceed;
         res.exitCode = ExitCode::AntivirusEnabled;
-        res.message = L"Windows Defender real-time protection is ON. Disable real-time antivirus before running.";
+        res.message = (config.mode == ActionMode::Revert)
+            ? L"Windows Defender real-time protection is ON; continuing /REVERT with read-before-write protection."
+            : L"Windows Defender real-time protection is ON. Disable real-time antivirus before running (or pass /FF).";
         return res;
     }
 

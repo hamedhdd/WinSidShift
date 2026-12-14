@@ -26,6 +26,7 @@ public:
     // Pure helpers (unit-testable)
     static bool ShouldSkipReparseDirectory(DWORD fileAttributes, DWORD reparseTag) noexcept;
     static bool IsKnownLockedSystemFile(const std::wstring& fullPath);
+    static bool IsDefenderProtectedPath(const std::wstring& fullPath);
 
 private:
     static std::vector<std::wstring> EnumerateTargetDrives(const Config& config);

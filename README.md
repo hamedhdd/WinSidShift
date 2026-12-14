@@ -22,9 +22,10 @@ A standalone native C++20 (Win32) Windows Machine SID and post-clone identity ch
   - Supports explicit `/SID=S-1-5-21-a-b-c`
 - **Core Mutation Pipeline** (modular `ISystemMutator` pipeline):
   - **Registry & SAM/SECURITY & Offline User Hives**: Walks `SAM`, `SECURITY`, `SYSTEM`, `SOFTWARE`, `HKU\.DEFAULT`, loaded user hives, **and mounts/unloads offline local user hives (`NTUSER.DAT` & `UsrClass.dat`) via `RegLoadKeyW`** after logoff; snapshots values before writing, skips registry symbolic links (`CurrentControlSet`, `SECURITY\SAM`), uses `REG_OPTION_BACKUP_RESTORE` for TrustedInstaller-owned keys, and rewrites Owner/Group/DACL/SACL, binary/string SIDs, and SID-named subkeys.
-  - **NTFS Permissions**: Iterative DFS over local fixed ACL-capable drives (filtered by `/D=`), skipping only name-surrogate reparse points (`IsReparseTagNameSurrogate`: junctions/symlinks/mount points) while descending into OneDrive/cloud and deduplicated folders, skipping kernel-locked root files (`pagefile.sys`, `swapfile.sys`, `hiberfil.sys`, `DumpStack.log.tmp`) on `ERROR_SHARING_VIOLATION`, and using non-propagating `GetKernelObjectSecurity`/`SetKernelObjectSecurity` (`FILE_FLAG_BACKUP_SEMANTICS`) to rewrite Owner/Group/DACL/SACL.
+  - **NTFS Permissions**: Iterative DFS over local fixed ACL-capable drives (filtered by `/D=`), using **read-before-write** (`READ_CONTROL` first, reopening for write only on the ~2–3% of objects containing the old SID), skipping only name-surrogate reparse points (`IsReparseTagNameSurrogate`: junctions/symlinks/mount points) while descending into OneDrive/cloud and deduplicated folders, skipping kernel-locked root files (`pagefile.sys`, `swapfile.sys`, `hiberfil.sys`, `DumpStack.log.tmp`) and Defender tamper-protected paths, and using non-propagating `GetKernelObjectSecurity`/`SetKernelObjectSecurity` (`FILE_FLAG_BACKUP_SEMANTICS`).
   - **Computer Name & Description**: Updates DNS hostname, NetBIOS name, `Tcpip\Parameters`, and `LanmanServer` comment (`/COMPNAME=`, `/COMPDESCR=`, `/CNMF=`, with `?` random hex and `*` MAC address expansion).
-  - **Machine Identifiers**: Resets `MachineGuid` (`/NMG`), SQM `MachineId` (`/NMID`), WSUS `SusClientId` (`/NW`), DHCPv6 `Dhcpv6DUID` (`/NDUID`), MSDTC CID via a one-time boot-triggered `NT AUTHORITY\SYSTEM` scheduled task (`\WinSidShift_ResetMSDTC`, removed on `/REVERT`, skip `/NCID`), IdentityCRL Device ID (`/NDI`), and optional Global Device ID (`/GDID` / `/NGDID`).
+  - **Machine Identifiers & Search**: Resets `MachineGuid` (`/NMG`), SQM `MachineId` (`/NMID`), WSUS `SusClientId` (`/NW`), DHCPv6 `Dhcpv6DUID` (`/NDUID`), MSDTC CID via a self-verifying one-time boot-triggered `NT AUTHORITY\SYSTEM` scheduled task (`\WinSidShift_ResetMSDTC`, removed on `/REVERT`, skip `/NCID`), IdentityCRL Device ID (`/NDI`), optional Global Device ID (`/GDID` / `/NGDID`), and stops `WSearch` + resets Windows Search index (`SetupCompletedSuccessfully=0`, skip `/NRS`).
+  - **Post-Logon UWP / Store App & Windows Security Center Repair**: Registers `\WinSidShift_PostLogon` (`TASK_TRIGGER_LOGON`, `BUILTIN\Users`) to automatically re-register Windows Security (`Microsoft.SecHealthUI`) and Store/Modern apps once per user at first logon (supports `/NPP`, `/RESETALLAPPS`, `/RESETAPPS=`, `/RESETAPPSFILE=`).
 - **Temporary `LocalSystem` Service & Logon Banner**:
   - Installs a quoted temporary service (`WinSidShiftSvc`), activates the logon-screen warning banner (`LegalNoticeCaption` / `LegalNoticeText`), logs off interactive sessions, runs mutations as `NT AUTHORITY\SYSTEM`, restores the banner, removes the service, and triggers `/R` (reboot) or `/S` (shutdown).
 - **Recovery & Audit**:
@@ -69,7 +70,12 @@ sidshift64 [options]
 | `/LOG=<path>` | Write interactive / `/DRYRUN` log to file (the background `LocalSystem` service always writes exclusively to `%SystemRoot%\Logs\WinSidShift.log`) |
 | `/NMG` / `/NMID` / `/NW` / `/NDUID` / `/NCID` / `/NDI` | Skip resetting MachineGuid, SQM MachineId, WSUS ID, DHCPv6 DUID, MSDTC CID, or Device ID |
 | `/GDID` / `/NGDID` | Force or skip Global Device ID reset |
-| `/REVERT` | Revert to the previous SID using saved `HKLM\SOFTWARE\WinSidShift` state |
+| `/NRS` | Do not reset Windows Search index |
+| `/NPP` | Skip post-logon UWP / Store app re-registration |
+| `/RESETALLAPPS` | Reset & re-register all Store/Modern apps at first logon |
+| `/RESETAPPS=<list>` | `;`-separated PackageFamilyNames (`*` wildcard, leading `-` excludes) |
+| `/RESETAPPSFILE=<file>` | Same filter list as `/RESETAPPS=`, one entry per line |
+| `/REVERT` | Revert to the previous SID using saved `HKLM\SOFTWARE\WinSidShift` state (warns instead of blocking on Defender) |
 | `/REPEAT` | Re-run the previous SID change with the saved old/new SIDs |
 | `/CLEARMSG` | Clear/restore the logon-screen warning banner |
 | `/RMT` / `/RMTNOW` | Remove `HKLM\SOFTWARE\WinSidShift` traces after completion or immediately |

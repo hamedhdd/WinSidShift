@@ -16,6 +16,13 @@ std::wstring ToLowerCopy(std::wstring s) {
     return s;
 }
 
+std::wstring StripExtendedPrefix(const std::wstring& fullPath) {
+    if (fullPath.rfind(L"\\\\?\\", 0) == 0) {
+        return fullPath.substr(4);
+    }
+    return fullPath;
+}
+
 } // namespace
 
 bool NtfsAclMutator::ShouldRun(const MutationContext& ctx) const {
@@ -33,11 +40,7 @@ bool NtfsAclMutator::ShouldSkipReparseDirectory(DWORD fileAttributes, DWORD repa
 }
 
 bool NtfsAclMutator::IsKnownLockedSystemFile(const std::wstring& fullPath) {
-    std::wstring p = fullPath;
-    if (p.rfind(L"\\\\?\\", 0) == 0) {
-        p.erase(0, 4);
-    }
-    // Only match kernel-locked files directly at a volume root (e.g., C:\pagefile.sys)
+    const std::wstring p = StripExtendedPrefix(fullPath);
     if (p.size() < 4 || p[1] != L':' || p[2] != L'\\') {
         return false;
     }
@@ -50,6 +53,21 @@ bool NtfsAclMutator::IsKnownLockedSystemFile(const std::wstring& fullPath) {
            leaf == L"swapfile.sys" ||
            leaf == L"hiberfil.sys" ||
            leaf == L"dumpstack.log.tmp";
+}
+
+bool NtfsAclMutator::IsDefenderProtectedPath(const std::wstring& fullPath) {
+    const std::wstring p = ToLowerCopy(StripExtendedPrefix(fullPath));
+    if (p.size() < 4 || p[1] != L':' || p[2] != L'\\') {
+        return false;
+    }
+    const std::wstring rel = p.substr(3);
+    auto matchesPrefix = [&](const wchar_t* prefix) {
+        const std::wstring pref(prefix);
+        return rel == pref || rel.rfind(pref + L"\\", 0) == 0;
+    };
+    return matchesPrefix(L"programdata\\microsoft\\windows defender") ||
+           matchesPrefix(L"program files\\windows defender") ||
+           matchesPrefix(L"program files (x86)\\windows defender");
 }
 
 std::vector<std::wstring> NtfsAclMutator::EnumerateTargetDrives(const Config& config) {
@@ -92,43 +110,35 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
     const DWORD shareFlags = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     const DWORD openFlags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
 
+    // Phase 1: Open READ-ONLY first so files without matching machine SIDs (~97% of the disk,
+    // including Tamper-Protected Windows Defender binaries/data) never request WRITE_DAC/WRITE_OWNER.
     bool hasSaclAccess = false;
-    HANDLE rawHandle = INVALID_HANDLE_VALUE;
     DWORD lastErr = ERROR_SUCCESS;
-
-    if (ctx.config.dryRun) {
-        rawHandle = ::CreateFileW(fullPath.c_str(), READ_CONTROL | ACCESS_SYSTEM_SECURITY,
-                                  shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
-        if (rawHandle != INVALID_HANDLE_VALUE) {
-            hasSaclAccess = true;
-        } else {
-            rawHandle = ::CreateFileW(fullPath.c_str(), READ_CONTROL,
-                                      shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
-            lastErr = ::GetLastError();
-        }
+    HANDLE rawRead = ::CreateFileW(fullPath.c_str(), READ_CONTROL | ACCESS_SYSTEM_SECURITY,
+                                   shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
+    if (rawRead != INVALID_HANDLE_VALUE) {
+        hasSaclAccess = true;
     } else {
-        const DWORD fullDesired = READ_CONTROL | WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY;
-        rawHandle = ::CreateFileW(fullPath.c_str(), fullDesired,
-                                  shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
-        if (rawHandle != INVALID_HANDLE_VALUE) {
-            hasSaclAccess = true;
-        } else {
-            rawHandle = ::CreateFileW(fullPath.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER,
-                                      shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
-            lastErr = ::GetLastError();
-        }
+        rawRead = ::CreateFileW(fullPath.c_str(), READ_CONTROL,
+                                shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
+        lastErr = ::GetLastError();
     }
 
-    if (rawHandle == INVALID_HANDLE_VALUE) {
+    if (rawRead == INVALID_HANDLE_VALUE) {
         if (lastErr == ERROR_SHARING_VIOLATION && IsKnownLockedSystemFile(fullPath)) {
             ctx.logger.Debug(L"Skipping kernel-locked system file: " + fullPath);
             return;
         }
-        ctx.logger.Error(L"NTFS open failed (error " + std::to_wstring(lastErr) + L"): " + fullPath);
+        if ((lastErr == ERROR_ACCESS_DENIED || lastErr == ERROR_SHARING_VIOLATION) &&
+            IsDefenderProtectedPath(fullPath)) {
+            ctx.logger.Debug(L"Skipping Defender-protected path (error " + std::to_wstring(lastErr) + L"): " + fullPath);
+            return;
+        }
+        ctx.logger.Error(L"NTFS read open failed (error " + std::to_wstring(lastErr) + L"): " + fullPath);
         ++ctx.stats.errorsEncountered;
         return;
     }
-    UniqueHandle fileGuard(rawHandle);
+    UniqueHandle readGuard(rawRead);
 
     SECURITY_INFORMATION reqInfo =
         OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
@@ -137,7 +147,7 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
     }
 
     DWORD sdSize = 0;
-    ::GetKernelObjectSecurity(fileGuard.get(), reqInfo, nullptr, 0, &sdSize);
+    ::GetKernelObjectSecurity(readGuard.get(), reqInfo, nullptr, 0, &sdSize);
     if (sdSize == 0) {
         const DWORD err = ::GetLastError();
         ctx.logger.Error(L"GetKernelObjectSecurity size query failed (error " + std::to_wstring(err) + L"): " + fullPath);
@@ -146,7 +156,7 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
     }
 
     std::vector<std::uint8_t> sdBuf(sdSize);
-    if (!::GetKernelObjectSecurity(fileGuard.get(), reqInfo, sdBuf.data(), sdSize, &sdSize)) {
+    if (!::GetKernelObjectSecurity(readGuard.get(), reqInfo, sdBuf.data(), sdSize, &sdSize)) {
         const DWORD err = ::GetLastError();
         ctx.logger.Error(L"GetKernelObjectSecurity read failed (error " + std::to_wstring(err) + L"): " + fullPath);
         ++ctx.stats.errorsEncountered;
@@ -161,12 +171,39 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
         return;
     }
     if (!rewritten.modified) {
-        return;
+        return; // Fast path: no old machine SID found — no write open needed!
     }
 
+    // Phase 2: Reopen ONLY with the exact write access bits required for changed components.
     if (!ctx.config.dryRun) {
-        // SetKernelObjectSecurity updates only this object's SD without quadratic subtree propagation.
-        if (!::SetKernelObjectSecurity(fileGuard.get(), rewritten.changedInfo, rewritten.selfRelativeSd.data())) {
+        readGuard.reset();
+
+        DWORD writeDesired = 0;
+        if ((rewritten.changedInfo & (OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION)) != 0) {
+            writeDesired |= WRITE_OWNER;
+        }
+        if ((rewritten.changedInfo & DACL_SECURITY_INFORMATION) != 0) {
+            writeDesired |= WRITE_DAC;
+        }
+        if ((rewritten.changedInfo & SACL_SECURITY_INFORMATION) != 0) {
+            writeDesired |= ACCESS_SYSTEM_SECURITY;
+        }
+
+        HANDLE rawWrite = ::CreateFileW(fullPath.c_str(), writeDesired,
+                                        shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
+        if (rawWrite == INVALID_HANDLE_VALUE) {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_ACCESS_DENIED && IsDefenderProtectedPath(fullPath)) {
+                ctx.logger.Debug(L"Skipping Defender-protected write (error 5): " + fullPath);
+                return;
+            }
+            ctx.logger.Error(L"NTFS write open failed (error " + std::to_wstring(err) + L"): " + fullPath);
+            ++ctx.stats.errorsEncountered;
+            return;
+        }
+        UniqueHandle writeGuard(rawWrite);
+
+        if (!::SetKernelObjectSecurity(writeGuard.get(), rewritten.changedInfo, rewritten.selfRelativeSd.data())) {
             const DWORD err = ::GetLastError();
             ctx.logger.Error(L"SetKernelObjectSecurity failed (error " + std::to_wstring(err) + L"): " + fullPath);
             ++ctx.stats.errorsEncountered;
@@ -211,8 +248,12 @@ void NtfsAclMutator::ProcessDirectoryTree(const std::wstring& rootPath, Mutation
         if (hFind == INVALID_HANDLE_VALUE) {
             const DWORD err = ::GetLastError();
             if (err != ERROR_FILE_NOT_FOUND && err != ERROR_NO_MORE_FILES) {
-                ctx.logger.Error(L"Directory enumeration failed (error " + std::to_wstring(err) + L"): " + currentDir);
-                ++ctx.stats.errorsEncountered;
+                if (err == ERROR_ACCESS_DENIED && IsDefenderProtectedPath(currentDir)) {
+                    ctx.logger.Debug(L"Skipping Defender-protected directory enumeration: " + currentDir);
+                } else {
+                    ctx.logger.Error(L"Directory enumeration failed (error " + std::to_wstring(err) + L"): " + currentDir);
+                    ++ctx.stats.errorsEncountered;
+                }
             }
             continue;
         }
@@ -231,8 +272,6 @@ void NtfsAclMutator::ProcessDirectoryTree(const std::wstring& rootPath, Mutation
 
             const bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
             if (isDir) {
-                // Only skip name-surrogate reparse points (junctions, symlinks, mount points).
-                // Descend into OneDrive / cloud-file and deduplicated directories.
                 if (!ShouldSkipReparseDirectory(fd.dwFileAttributes, fd.dwReserved0)) {
                     stack.push_back(std::move(childPath));
                 }

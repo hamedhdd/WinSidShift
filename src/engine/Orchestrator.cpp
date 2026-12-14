@@ -4,6 +4,7 @@
 #include "engine/IdentifiersMutator.hpp"
 #include "engine/MachineSidProvider.hpp"
 #include "engine/NtfsAclMutator.hpp"
+#include "engine/PostLogonAppsMutator.hpp"
 #include "engine/RegistrySidMutator.hpp"
 #include "engine/StateStore.hpp"
 
@@ -49,6 +50,7 @@ Orchestrator::Orchestrator(
         RegisterMutator(std::make_unique<NtfsAclMutator>());
         RegisterMutator(std::make_unique<ComputerNameMutator>());
         RegisterMutator(std::make_unique<IdentifiersMutator>());
+        RegisterMutator(std::make_unique<PostLogonAppsMutator>());
     }
 }
 
@@ -126,7 +128,8 @@ ExitCode Orchestrator::Run(const Config& config, const std::wstring& executableP
     }
 
     if (config.mode == ActionMode::RemoveTracesNow) {
-        logger_.Info(L"Removing WinSidShift state traces (HKLM\\Software\\WinSidShift)...");
+        logger_.Info(L"Removing WinSidShift state traces (HKLM\\Software\\WinSidShift) and post-logon task...");
+        PostLogonAppsMutator::Cleanup(logger_);
         if (!stateStore_.Clear()) {
             logger_.Error(L"Failed to clear WinSidShift state store.");
             return ExitCode::SystemError;

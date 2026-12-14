@@ -22,6 +22,9 @@ constexpr DWORD kFlagSkipGlobalDeviceId  = 1u << 10;
 constexpr DWORD kFlagHasComputerName     = 1u << 11;
 constexpr DWORD kFlagHasComputerDescr    = 1u << 12;
 constexpr DWORD kFlagHasPendingConfig    = 1u << 13;
+constexpr DWORD kFlagSkipSearchReset     = 1u << 14;
+constexpr DWORD kFlagNoPostProcessing    = 1u << 15;
+constexpr DWORD kFlagResetAllApps        = 1u << 16;
 
 std::wstring ReadRegString(HKEY key, const wchar_t* valueName) {
     DWORD type = 0;
@@ -124,6 +127,9 @@ std::optional<OperationState> RegistryStateStore::Load() const {
         cfg.skipDeviceId        = (flags & kFlagSkipDeviceId) != 0;
         cfg.forceGlobalDeviceId = (flags & kFlagForceGlobalDeviceId) != 0;
         cfg.skipGlobalDeviceId  = (flags & kFlagSkipGlobalDeviceId) != 0;
+        cfg.skipSearchReset     = (flags & kFlagSkipSearchReset) != 0;
+        cfg.noPostProcessing    = (flags & kFlagNoPostProcessing) != 0;
+        cfg.resetAllApps        = (flags & kFlagResetAllApps) != 0;
 
         if ((flags & kFlagHasComputerName) != 0) {
             cfg.computerName = ReadRegString(key.get(), L"CfgComputerName");
@@ -131,6 +137,7 @@ std::optional<OperationState> RegistryStateStore::Load() const {
         if ((flags & kFlagHasComputerDescr) != 0) {
             cfg.computerDescr = ReadRegString(key.get(), L"CfgComputerDescr");
         }
+        cfg.resetAppsFilter = ReadRegString(key.get(), L"CfgResetAppsFilter");
         cfg.drivesFilter = ReadRegString(key.get(), L"CfgDrivesFilter");
         cfg.logFilePath = ReadRegString(key.get(), L"CfgLogFilePath");
     }
@@ -177,6 +184,9 @@ bool RegistryStateStore::Save(const OperationState& state) {
         if (cfg.skipDeviceId)        flags |= kFlagSkipDeviceId;
         if (cfg.forceGlobalDeviceId) flags |= kFlagForceGlobalDeviceId;
         if (cfg.skipGlobalDeviceId)  flags |= kFlagSkipGlobalDeviceId;
+        if (cfg.skipSearchReset)     flags |= kFlagSkipSearchReset;
+        if (cfg.noPostProcessing)    flags |= kFlagNoPostProcessing;
+        if (cfg.resetAllApps)        flags |= kFlagResetAllApps;
         if (cfg.computerName.has_value())  flags |= kFlagHasComputerName;
         if (cfg.computerDescr.has_value()) flags |= kFlagHasComputerDescr;
 
@@ -184,6 +194,7 @@ bool RegistryStateStore::Save(const OperationState& state) {
         ok &= WriteRegDword(key.get(), L"CfgFinishAction", static_cast<DWORD>(cfg.finishAction));
         ok &= WriteRegString(key.get(), L"CfgComputerName", cfg.computerName.value_or(L""));
         ok &= WriteRegString(key.get(), L"CfgComputerDescr", cfg.computerDescr.value_or(L""));
+        ok &= WriteRegString(key.get(), L"CfgResetAppsFilter", cfg.resetAppsFilter);
         ok &= WriteRegString(key.get(), L"CfgDrivesFilter", cfg.drivesFilter);
         ok &= WriteRegString(key.get(), L"CfgLogFilePath", cfg.logFilePath);
     }

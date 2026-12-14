@@ -3,6 +3,19 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-14
+
+### Added
+- **Automatic Post-Logon UWP / Store App & Windows Security Center Repair** (`PostLogonAppsMutator`):
+  - Registers a per-user logon Scheduled Task (`\WinSidShift_PostLogon`, `BUILTIN\Users`) backed by a protected read-only script (`%SystemRoot%\WinSidShift\postlogon.ps1`, DACL `SY/BA Full`, `BU Read+Execute`) that runs once per user on first logon to re-register Windows Security (`Microsoft.SecHealthUI`) and Store/Modern apps for the user's new SID (works for both Administrator and standard user accounts with zero UAC prompts).
+  - Added `/NPP` (skip post-logon repair), `/RESETALLAPPS`, `/RESETAPPS=<list>`, and `/RESETAPPSFILE=<file>` switches (with strict filter token sanitization to prevent PowerShell injection).
+- **Windows Search Stop & Index Reset (`/NRS`)**: Stops `WSearch` before the registry walk to unlock `Windows Search\Gather\...\Sites\{<SID>}` and `UninstalledStoreApps\<SID>` keys, and sets `SetupCompletedSuccessfully=0` so Search rebuilds cleanly on next boot unless `/NRS` is specified.
+
+### Fixed
+- **Eliminated 153 Windows Defender NTFS Errors via Read-Before-Write**: `NtfsAclMutator` now opens files with `READ_CONTROL` first and only reopens with the exact needed write bits (`WRITE_DAC` / `WRITE_OWNER` / `ACCESS_SYSTEM_SECURITY`) on objects that actually contain the old machine SID (~2–3% of disk), gracefully skipping Defender tamper-protected paths.
+- **Unblocked `/REVERT` When Security Center UI Is Unavailable**: `AntivirusCheck` now warns instead of failing during `/REVERT` so rollback always works without needing Security Center UI.
+- `/RMTNOW` now also cleans up `\WinSidShift_PostLogon` and `%SystemRoot%\WinSidShift\postlogon.ps1`.
+
 ## [0.4.4] - 2026-12-14
 
 ### Fixed
