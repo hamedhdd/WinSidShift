@@ -3,6 +3,12 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.3] - 2026-12-14
+
+### Fixed
+- **Clean `/RMT` Registry Trace Removal**: `ClearMsdtcAttemptCounter` now deletes `HKLM\SOFTWARE\WinSidShift` if it has `0` subkeys and `0` values after removing `MsdtcResetAttempts`, preventing an empty state key from remaining after `/RMT` runs (while preserving non-empty revert state on normal runs).
+- **Resilient MSDTC Reinstall Verification**: `ExecuteMsdtcBootReset` now bases success on `msdtc -install` launching plus `MSDTC` service and `HKLM\SOFTWARE\Classes\CID` presence, logging a warning if `msdtc.exe` returned a non-zero exit code so quirky exit codes do not trigger 3 unnecessary uninstall/install boot loops.
+
 ## [0.4.2] - 2026-12-14
 
 ### Fixed

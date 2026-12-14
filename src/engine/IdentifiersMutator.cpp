@@ -170,10 +170,27 @@ DWORD IncrementMsdtcAttemptCounter() {
 }
 
 void ClearMsdtcAttemptCounter() {
-    HKEY raw = nullptr;
-    if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kStateKeyPath, 0, KEY_WRITE | KEY_WOW64_64KEY, &raw) == ERROR_SUCCESS) {
+    bool isEmpty = false;
+    {
+        HKEY raw = nullptr;
+        if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kStateKeyPath, 0,
+                            KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, &raw) != ERROR_SUCCESS) {
+            return;
+        }
         UniqueRegKey guard(raw);
         ::RegDeleteValueW(guard.get(), kMsdtcAttemptsValue);
+
+        DWORD subKeys = 0;
+        DWORD values = 0;
+        if (::RegQueryInfoKeyW(guard.get(), nullptr, nullptr, nullptr, &subKeys, nullptr, nullptr,
+                               &values, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS &&
+            subKeys == 0 && values == 0) {
+            isEmpty = true;
+        }
+    }
+    // If /RMT cleared the state key earlier, remove the empty key left behind by the retry counter.
+    if (isEmpty) {
+        ::RegDeleteKeyExW(HKEY_LOCAL_MACHINE, kStateKeyPath, KEY_WOW64_64KEY, 0);
     }
 }
 
@@ -517,13 +534,19 @@ ExitCode IdentifiersMutator::ExecuteMsdtcBootReset(ILogger& logger) {
         logger.Info(L"msdtc -install exited with code " + std::to_wstring(installExit) + L".");
     }
 
-    // Verify MSDTC installation state (both exit code and service/CID registry presence)
+    // Verify MSDTC installation via service and CID registry presence (msdtc.exe exit codes can
+    // vary across Windows builds even when installation succeeds; log non-zero codes clearly).
     const bool svcPresent = MsdtcServiceExists();
     const bool cidPresent = KeyExists(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CID");
-    const bool succeeded = installLaunched && installExit == 0 && svcPresent && cidPresent;
+    const bool succeeded = installLaunched && svcPresent && cidPresent;
 
     if (succeeded) {
-        logger.Info(L"MSDTC reinstall verified (exit=0, service=present, CID=present). Cleaning up boot task and staged binary.");
+        if (installExit != 0) {
+            logger.Warn(L"msdtc -install returned exit code " + std::to_wstring(installExit) +
+                        L", but MSDTC service and HKLM\\SOFTWARE\\Classes\\CID are both present; treating reset as succeeded.");
+        } else {
+            logger.Info(L"MSDTC reinstall verified (exit=0, service=present, CID=present). Cleaning up boot task and staged binary.");
+        }
         std::uint64_t cleanupErrors = 0;
         RemoveMsdtcBootTaskIfPresent(false, logger, cleanupErrors);
         ClearMsdtcAttemptCounter();
