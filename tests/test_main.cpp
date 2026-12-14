@@ -176,6 +176,8 @@ void TestCliParser() {
     EXPECT_TRUE(CliParser::Parse({ L"/R", L"/S" }).exitCode == ExitCode::InvalidArguments);
     EXPECT_TRUE(CliParser::Parse({ L"/SID=S-1-5-18" }).exitCode == ExitCode::InvalidSid);
     EXPECT_TRUE(CliParser::Parse({ L"/LOG=" }).exitCode == ExitCode::InvalidArguments);
+    auto rMsdtc = CliParser::Parse({ L"/MSDTCRESET" });
+    EXPECT_TRUE(rMsdtc.exitCode == ExitCode::Ok && rMsdtc.config.mode == ActionMode::MsdtcReset);
 
     std::wstring err, warn;
     EXPECT_TRUE(!CliParser::ValidateComputerName(L"123456789012345", err, warn));
@@ -526,6 +528,21 @@ void TestLogPathSecurity() {
         winLogs += L"Logs\\WinSidShift_CheckOnly.log";
         EXPECT_TRUE(LogPathSecurity::IsAdminOnlyLogDestination(winLogs));
     }
+
+    // Verify atomic CreateFileW-backed ConsoleFileLogger writes UTF-8 cleanly
+    const auto tempLog = std::filesystem::temp_directory_path() / L"WinSidShift_AtomicLogger_Test.log";
+    std::error_code ec;
+    std::filesystem::remove(tempLog, ec);
+    {
+        ConsoleFileLogger fileLog(tempLog.wstring(), false);
+        EXPECT_TRUE(fileLog.IsFileOpen());
+        fileLog.Info(L"atomic-logger-ok");
+    }
+    std::ifstream in(tempLog);
+    std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    EXPECT_TRUE(content.find("atomic-logger-ok") != std::string::npos);
+    std::filesystem::remove(tempLog, ec);
 }
 
 } // namespace

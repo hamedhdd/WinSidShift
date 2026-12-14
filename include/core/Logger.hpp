@@ -1,8 +1,8 @@
 #pragma once
 
 #include "core/Interfaces.hpp"
+#include "core/WinHandle.hpp"
 
-#include <fstream>
 #include <mutex>
 #include <string>
 
@@ -29,11 +29,15 @@ public:
     static bool IsReparsePoint(const std::wstring& path);
 };
 
+// Thread-safe console + file logger.
+// Opens log files atomically with FILE_FLAG_OPEN_REPARSE_POINT and validates
+// FILE_ATTRIBUTE_REPARSE_POINT on the open handle (zero TOCTOU symlink race).
 class ConsoleFileLogger final : public ILogger {
 public:
     explicit ConsoleFileLogger(const std::wstring& logFilePath = L"", bool echoToConsole = true);
-    ~ConsoleFileLogger() override;
+    ~ConsoleFileLogger() override = default;
 
+    bool IsFileOpen() const noexcept { return fileHandle_ != nullptr; }
     void Log(LogLevel level, const std::wstring& message) override;
 
 private:
@@ -42,7 +46,7 @@ private:
 
     std::mutex mutex_;
     bool echoToConsole_ = true;
-    std::wofstream file_;
+    UniqueHandle fileHandle_;
 };
 
 } // namespace winsidshift

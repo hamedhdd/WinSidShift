@@ -1,5 +1,6 @@
 #include "cli/CliParser.hpp"
 #include "core/Logger.hpp"
+#include "engine/IdentifiersMutator.hpp"
 #include "engine/Orchestrator.hpp"
 #include "engine/StateStore.hpp"
 #include "service/LogonBanner.hpp"
@@ -54,10 +55,16 @@ int wmain(int argc, wchar_t* argv[]) {
         return ToInt(ExitCode::Ok);
     }
 
+    // Boot-time MSDTC reset mode: invoked by \WinSidShift_ResetMSDTC scheduled task as SYSTEM.
+    // Runs msdtc -uninstall && msdtc -install, verifies exit codes, and removes the task only on success.
+    if (parsed.config.mode == ActionMode::MsdtcReset) {
+        ConsoleFileLogger logger(GetDefaultServiceLogPath(), false);
+        return ToInt(IdentifiersMutator::ExecuteMsdtcBootReset(logger));
+    }
+
     // Service worker mode: launched by Windows Service Control Manager as LocalSystem.
     // Always writes exclusively to %SystemRoot%\Logs\WinSidShift.log (admin/SYSTEM-only
-    // directory) and never opens user-supplied /LOG= paths as SYSTEM, eliminating CWE-59
-    // symlink/parent-rename redirection entirely by design.
+    // directory) and never opens user-supplied /LOG= paths as SYSTEM.
     if (parsed.config.mode == ActionMode::ServiceWorker) {
         return TempServiceHost::RunServiceDispatcher([&]() -> ExitCode {
             const std::wstring svcLogPath = GetDefaultServiceLogPath();
@@ -70,10 +77,19 @@ int wmain(int argc, wchar_t* argv[]) {
         });
     }
 
-    // Interactive CLI mode
+    // Interactive CLI mode (atomic FILE_FLAG_OPEN_REPARSE_POINT handle validation in ConsoleFileLogger)
     ConsoleFileLogger logger(parsed.config.logFilePath, true);
-    if (!parsed.config.logFilePath.empty() && !parsed.config.dryRun) {
-        logger.Info(L"Note: Background LocalSystem service logs are written to " + GetDefaultServiceLogPath());
+    if (!parsed.config.logFilePath.empty()) {
+        if (!logger.IsFileOpen()) {
+            logger.Warn(L"Could not open interactive log file (or target is a symlink/reparse point): " +
+                        parsed.config.logFilePath);
+        } else if (!LogPathSecurity::IsAdminOnlyLogDestination(parsed.config.logFilePath)) {
+            logger.Warn(L"Interactive /LOG path is in a directory writable by non-administrators: " +
+                        parsed.config.logFilePath);
+        }
+        if (!parsed.config.dryRun) {
+            logger.Info(L"Note: Background LocalSystem service logs are written to " + GetDefaultServiceLogPath());
+        }
     }
     RegistryStateStore stateStore;
     TempServiceHost serviceHost;

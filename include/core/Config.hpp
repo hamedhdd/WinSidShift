@@ -13,6 +13,7 @@ enum class ActionMode {
     ClearMessage,
     RemoveTracesNow,
     ServiceWorker,
+    MsdtcReset,
     ShowHelp
 };
 

@@ -3,6 +3,16 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-14
+
+### Fixed
+- **Atomic Self-Verifying MSDTC Boot Reset (`/MSDTCRESET`)**: Replaced multi-step `msdtc` + unconditional `schtasks /Delete` actions with a single `sidshift64.exe /MSDTCRESET` action that runs `msdtc -uninstall` and `msdtc -install`, checks exit codes, logs to `%SystemRoot%\Logs\WinSidShift.log`, and deletes `\WinSidShift_ResetMSDTC` **only** when `msdtc -install` succeeds (leaving the task to retry on next boot if installation fails).
+- **Accurate Task Scheduler Error Logging**: Formatted COM `HRESULT` values in `0x%08lX` hex and recorded the exact failing API step so failures never print `HRESULT 0`.
+- **Active Interactive `/LOG=` Warning**: Interactive mode now uses `LogPathSecurity::IsAdminOnlyLogDestination` to warn when an elevated `/LOG=` target resides in a non-admin-writable directory.
+
+### Security
+- **TOCTOU-Free Log File Opening (CWE-367 / CWE-59)**: Replaced check-then-open `std::wofstream` in `ConsoleFileLogger` with atomic Win32 `CreateFileW(..., FILE_FLAG_OPEN_REPARSE_POINT)` followed by `GetFileInformationByHandle` validation on the open handle.
+
 ## [0.4.0] - 2026-12-14
 
 ### Changed

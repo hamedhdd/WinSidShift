@@ -14,6 +14,26 @@ namespace {
 
 constexpr const wchar_t* kMsdtcTaskName = L"WinSidShift_ResetMSDTC";
 
+std::wstring FormatHResult(HRESULT hr) {
+    wchar_t buf[16]{};
+    std::swprintf(buf, sizeof(buf) / sizeof(buf[0]), L"0x%08lX", static_cast<unsigned long>(hr));
+    return std::wstring(buf);
+}
+
+std::wstring GetSelfExecutablePath() {
+    std::vector<wchar_t> buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0) {
+            return {};
+        }
+        if (len < buf.size() - 1) {
+            return std::wstring(buf.data(), len);
+        }
+        buf.resize(buf.size() * 2, L'\0');
+    }
+}
+
 bool WriteRegStringVal(HKEY root, const wchar_t* subKey, const wchar_t* valName, const std::wstring& val) {
     HKEY raw = nullptr;
     if (::RegOpenKeyExW(root, subKey, 0, KEY_WRITE | KEY_WOW64_64KEY, &raw) != ERROR_SUCCESS) {
@@ -61,50 +81,78 @@ std::wstring GetSystem32Dir() {
     return L"C:\\Windows\\System32\\";
 }
 
-// Helper to append an IExecAction to a Task Scheduler 2.0 action collection without cmd.exe.
-bool AddExecAction(IActionCollection* actions, const std::wstring& exePath, const std::wstring& args) {
-    IAction* action = nullptr;
-    if (FAILED(actions->Create(TASK_ACTION_EXEC, &action)) || action == nullptr) {
-        return false;
-    }
-    IExecAction* execAction = nullptr;
-    const HRESULT hrQi = action->QueryInterface(IID_IExecAction, reinterpret_cast<void**>(&execAction));
-    action->Release();
-    if (FAILED(hrQi) || execAction == nullptr) {
+bool RunHiddenProcess(const std::wstring& exePath, const std::wstring& args, DWORD& exitCodeOut, DWORD& win32ErrOut) {
+    exitCodeOut = static_cast<DWORD>(-1);
+    win32ErrOut = ERROR_SUCCESS;
+
+    std::wstring cmdLine = L"\"" + exePath + L"\" " + args;
+    std::vector<wchar_t> mutableCmd(cmdLine.begin(), cmdLine.end());
+    mutableCmd.push_back(L'\0');
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi{};
+
+    if (!::CreateProcessW(
+            exePath.c_str(),
+            mutableCmd.data(),
+            nullptr,
+            nullptr,
+            FALSE,
+            CREATE_NO_WINDOW,
+            nullptr,
+            nullptr,
+            &si,
+            &pi)) {
+        win32ErrOut = ::GetLastError();
         return false;
     }
 
-    const HRESULT hr1 = execAction->put_Path(_bstr_t(exePath.c_str()));
-    const HRESULT hr2 = execAction->put_Arguments(_bstr_t(args.c_str()));
-    execAction->Release();
-    return SUCCEEDED(hr1) && SUCCEEDED(hr2);
+    UniqueHandle procGuard(pi.hProcess);
+    UniqueHandle threadGuard(pi.hThread);
+
+    const DWORD waitRc = ::WaitForSingleObject(procGuard.get(), 120000); // 120s timeout
+    if (waitRc != WAIT_OBJECT_0) {
+        win32ErrOut = (waitRc == WAIT_TIMEOUT) ? ERROR_TIMEOUT : ::GetLastError();
+        return false;
+    }
+    if (!::GetExitCodeProcess(procGuard.get(), &exitCodeOut)) {
+        win32ErrOut = ::GetLastError();
+        return false;
+    }
+    return true;
 }
 
-// Removes any pending WinSidShift_ResetMSDTC boot task (called on /REVERT).
-void RemoveMsdtcBootTaskIfPresent(bool dryRun, ILogger& logger, std::uint64_t& errorsOut) {
+bool RemoveMsdtcBootTaskIfPresent(bool dryRun, ILogger& logger, std::uint64_t& errorsOut) {
     if (dryRun) {
         logger.Info(L"Removing pending MSDTC boot task if present [DRY-RUN].");
-        return;
+        return true;
     }
 
     const HRESULT hrInit = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool shouldUninit = SUCCEEDED(hrInit);
+    bool removedOrAbsent = false;
+    const wchar_t* failedStep = L"CoCreateInstance";
+    HRESULT hr = E_FAIL;
 
     ITaskService* pService = nullptr;
-    HRESULT hr = ::CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
-                                    IID_ITaskService, reinterpret_cast<void**>(&pService));
+    hr = ::CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
+                            IID_ITaskService, reinterpret_cast<void**>(&pService));
     if (SUCCEEDED(hr) && pService != nullptr) {
+        failedStep = L"ITaskService::Connect";
         hr = pService->Connect(_variant_t(), _variant_t(), _variant_t(), _variant_t());
         if (SUCCEEDED(hr)) {
+            failedStep = L"ITaskService::GetFolder";
             ITaskFolder* pRoot = nullptr;
             hr = pService->GetFolder(_bstr_t(L"\\"), &pRoot);
             if (SUCCEEDED(hr) && pRoot != nullptr) {
-                const HRESULT hrDel = pRoot->DeleteTask(_bstr_t(kMsdtcTaskName), 0);
-                if (SUCCEEDED(hrDel)) {
-                    logger.Info(L"Removed pending MSDTC boot reset task (\\WinSidShift_ResetMSDTC).");
-                } else if (hrDel != HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) {
-                    logger.Error(L"Failed to remove pending MSDTC boot task (HRESULT " + std::to_wstring(hrDel) + L").");
-                    ++errorsOut;
+                failedStep = L"ITaskFolder::DeleteTask";
+                hr = pRoot->DeleteTask(_bstr_t(kMsdtcTaskName), 0);
+                if (SUCCEEDED(hr)) {
+                    logger.Info(L"Removed MSDTC boot reset task (\\WinSidShift_ResetMSDTC).");
+                    removedOrAbsent = true;
+                } else if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)) {
+                    removedOrAbsent = true;
                 }
                 pRoot->Release();
             }
@@ -115,14 +163,19 @@ void RemoveMsdtcBootTaskIfPresent(bool dryRun, ILogger& logger, std::uint64_t& e
     if (shouldUninit) {
         ::CoUninitialize();
     }
+
+    if (!removedOrAbsent) {
+        logger.Error(std::wstring(L"Failed to remove MSDTC boot task at step ") + failedStep +
+                     L" (HRESULT " + FormatHResult(hr) + L").");
+        ++errorsOut;
+    }
+    return removedOrAbsent;
 }
 
 // Registers a one-time boot-triggered (TASK_TRIGGER_BOOT) Scheduled Task running as
-// NT AUTHORITY\SYSTEM (Session 0, hidden, no console window, works on headless/non-admin systems).
-// Executes three sequential direct actions (no cmd.exe):
-//   1. msdtc.exe -uninstall
-//   2. msdtc.exe -install
-//   3. schtasks.exe /Delete /TN "\WinSidShift_ResetMSDTC" /F
+// NT AUTHORITY\SYSTEM invoking `sidshift64.exe /MSDTCRESET`.
+// That handler checks exit codes for both `msdtc -uninstall` and `msdtc -install`, logs
+// results, and deletes the scheduled task ONLY when `msdtc -install` succeeds.
 bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& errorsOut) {
     if (!KeyExists(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CID")) {
         logger.Info(L"MSDTC CID key not present; skipping MSDTC reset.");
@@ -131,37 +184,51 @@ bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& err
 
     const std::wstring sys32 = GetSystem32Dir();
     const std::wstring msdtcExe = sys32 + L"msdtc.exe";
-    const std::wstring schtasksExe = sys32 + L"schtasks.exe";
     const DWORD attrs = ::GetFileAttributesW(msdtcExe.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
         logger.Info(L"msdtc.exe not present; skipping MSDTC reset.");
         return false;
     }
 
+    const std::wstring selfExe = GetSelfExecutablePath();
+    if (selfExe.empty()) {
+        logger.Error(L"Could not resolve WinSidShift executable path for MSDTC boot task.");
+        ++errorsOut;
+        return false;
+    }
+
     if (dryRun) {
-        logger.Info(L"Scheduling one-time SYSTEM boot task (\\WinSidShift_ResetMSDTC) for msdtc -uninstall/-install [DRY-RUN].");
+        logger.Info(L"Scheduling one-time SYSTEM boot task (\\WinSidShift_ResetMSDTC) -> \"" +
+                    selfExe + L"\" /MSDTCRESET [DRY-RUN].");
         return true;
     }
 
     const HRESULT hrInit = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool shouldUninit = SUCCEEDED(hrInit);
     bool registered = false;
+    const wchar_t* failedStep = L"CoCreateInstance";
+    HRESULT hr = E_FAIL;
 
     ITaskService* pService = nullptr;
-    HRESULT hr = ::CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
-                                    IID_ITaskService, reinterpret_cast<void**>(&pService));
+    hr = ::CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
+                            IID_ITaskService, reinterpret_cast<void**>(&pService));
     if (SUCCEEDED(hr) && pService != nullptr) {
+        failedStep = L"ITaskService::Connect";
         hr = pService->Connect(_variant_t(), _variant_t(), _variant_t(), _variant_t());
         if (SUCCEEDED(hr)) {
+            failedStep = L"ITaskService::GetFolder";
             ITaskFolder* pRoot = nullptr;
             hr = pService->GetFolder(_bstr_t(L"\\"), &pRoot);
             if (SUCCEEDED(hr) && pRoot != nullptr) {
+                failedStep = L"ITaskService::NewTask";
                 ITaskDefinition* pTask = nullptr;
                 hr = pService->NewTask(0, &pTask);
                 if (SUCCEEDED(hr) && pTask != nullptr) {
                     // Principal: NT AUTHORITY\SYSTEM with highest privileges
                     IPrincipal* pPrincipal = nullptr;
-                    if (SUCCEEDED(pTask->get_Principal(&pPrincipal)) && pPrincipal != nullptr) {
+                    failedStep = L"get_Principal";
+                    hr = pTask->get_Principal(&pPrincipal);
+                    if (SUCCEEDED(hr) && pPrincipal != nullptr) {
                         pPrincipal->put_UserId(_bstr_t(L"NT AUTHORITY\\SYSTEM"));
                         pPrincipal->put_LogonType(TASK_LOGON_SERVICE_ACCOUNT);
                         pPrincipal->put_RunLevel(TASK_RUNLEVEL_HIGHEST);
@@ -169,41 +236,67 @@ bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& err
                     }
 
                     // Settings: hidden, run on battery, start when available
-                    ITaskSettings* pSettings = nullptr;
-                    if (SUCCEEDED(pTask->get_Settings(&pSettings)) && pSettings != nullptr) {
-                        pSettings->put_StartWhenAvailable(VARIANT_TRUE);
-                        pSettings->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
-                        pSettings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
-                        pSettings->put_Hidden(VARIANT_TRUE);
-                        pSettings->Release();
+                    if (SUCCEEDED(hr)) {
+                        ITaskSettings* pSettings = nullptr;
+                        failedStep = L"get_Settings";
+                        hr = pTask->get_Settings(&pSettings);
+                        if (SUCCEEDED(hr) && pSettings != nullptr) {
+                            pSettings->put_StartWhenAvailable(VARIANT_TRUE);
+                            pSettings->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
+                            pSettings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
+                            pSettings->put_Hidden(VARIANT_TRUE);
+                            pSettings->Release();
+                        }
                     }
 
                     // Trigger: ONSTART (at system boot, before any user logs on)
-                    bool triggerOk = false;
-                    ITriggerCollection* pTriggers = nullptr;
-                    if (SUCCEEDED(pTask->get_Triggers(&pTriggers)) && pTriggers != nullptr) {
-                        ITrigger* pTrigger = nullptr;
-                        if (SUCCEEDED(pTriggers->Create(TASK_TRIGGER_BOOT, &pTrigger)) && pTrigger != nullptr) {
-                            pTrigger->put_Enabled(VARIANT_TRUE);
-                            triggerOk = true;
-                            pTrigger->Release();
+                    if (SUCCEEDED(hr)) {
+                        ITriggerCollection* pTriggers = nullptr;
+                        failedStep = L"get_Triggers";
+                        hr = pTask->get_Triggers(&pTriggers);
+                        if (SUCCEEDED(hr) && pTriggers != nullptr) {
+                            ITrigger* pTrigger = nullptr;
+                            failedStep = L"ITriggerCollection::Create(BOOT)";
+                            hr = pTriggers->Create(TASK_TRIGGER_BOOT, &pTrigger);
+                            if (SUCCEEDED(hr) && pTrigger != nullptr) {
+                                hr = pTrigger->put_Enabled(VARIANT_TRUE);
+                                pTrigger->Release();
+                            }
+                            pTriggers->Release();
                         }
-                        pTriggers->Release();
                     }
 
-                    // Actions: uninstall MSDTC, reinstall MSDTC, delete this task
-                    bool actionsOk = false;
-                    IActionCollection* pActions = nullptr;
-                    if (SUCCEEDED(pTask->get_Actions(&pActions)) && pActions != nullptr) {
-                        const bool a1 = AddExecAction(pActions, msdtcExe, L"-uninstall");
-                        const bool a2 = AddExecAction(pActions, msdtcExe, L"-install");
-                        const bool a3 = AddExecAction(pActions, schtasksExe, L"/Delete /TN \"\\WinSidShift_ResetMSDTC\" /F");
-                        actionsOk = a1 && a2 && a3;
-                        pActions->Release();
+                    // Single self-verifying action: sidshift64.exe /MSDTCRESET
+                    if (SUCCEEDED(hr)) {
+                        IActionCollection* pActions = nullptr;
+                        failedStep = L"get_Actions";
+                        hr = pTask->get_Actions(&pActions);
+                        if (SUCCEEDED(hr) && pActions != nullptr) {
+                            IAction* pAction = nullptr;
+                            failedStep = L"IActionCollection::Create(EXEC)";
+                            hr = pActions->Create(TASK_ACTION_EXEC, &pAction);
+                            if (SUCCEEDED(hr) && pAction != nullptr) {
+                                IExecAction* pExec = nullptr;
+                                failedStep = L"QueryInterface(IExecAction)";
+                                hr = pAction->QueryInterface(IID_IExecAction, reinterpret_cast<void**>(&pExec));
+                                pAction->Release();
+                                if (SUCCEEDED(hr) && pExec != nullptr) {
+                                    failedStep = L"IExecAction::put_Path";
+                                    hr = pExec->put_Path(_bstr_t(selfExe.c_str()));
+                                    if (SUCCEEDED(hr)) {
+                                        failedStep = L"IExecAction::put_Arguments";
+                                        hr = pExec->put_Arguments(_bstr_t(L"/MSDTCRESET"));
+                                    }
+                                    pExec->Release();
+                                }
+                            }
+                            pActions->Release();
+                        }
                     }
 
-                    if (triggerOk && actionsOk) {
+                    if (SUCCEEDED(hr)) {
                         IRegisteredTask* pRegTask = nullptr;
+                        failedStep = L"RegisterTaskDefinition";
                         hr = pRoot->RegisterTaskDefinition(
                             _bstr_t(kMsdtcTaskName),
                             pTask,
@@ -231,13 +324,13 @@ bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& err
     }
 
     if (!registered) {
-        logger.Error(L"Failed to register MSDTC boot reset task (\\WinSidShift_ResetMSDTC, HRESULT " +
-                     std::to_wstring(hr) + L").");
+        logger.Error(std::wstring(L"Failed to register MSDTC boot task (\\WinSidShift_ResetMSDTC) at step ") +
+                     failedStep + L" (HRESULT " + FormatHResult(hr) + L").");
         ++errorsOut;
         return false;
     }
 
-    logger.Info(L"Registered one-time SYSTEM boot task (\\WinSidShift_ResetMSDTC) to reset MSDTC at startup.");
+    logger.Info(L"Registered one-time SYSTEM boot task (\\WinSidShift_ResetMSDTC) -> /MSDTCRESET.");
     return true;
 }
 
@@ -253,11 +346,44 @@ std::wstring IdentifiersMutator::GenerateGuidString(bool withBraces) {
         buf, sizeof(buf) / sizeof(buf[0]),
         withBraces
             ? L"{%08lX-%04hX-%04hX-%02hhX%02hhX-%02hhX%02hhX%02hhX%02hhX%02hhX%02hhX}"
-            : L"%08lx-%04hx-%04hx-%02hhx%02hhx-%02hhx%02hhx-%02hhx%02hhx%02hhx%02hhx",
+            : L"%08lx-%04hx-%04hx-%02hhx%02hhx-%02hhx%02hhx-%02hhx%02hhx-%02hhx%02hhx",
         guid.Data1, guid.Data2, guid.Data3,
         guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3],
         guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]);
     return std::wstring(buf);
+}
+
+ExitCode IdentifiersMutator::ExecuteMsdtcBootReset(ILogger& logger) {
+    const std::wstring msdtcExe = GetSystem32Dir() + L"msdtc.exe";
+    logger.Info(L"Starting boot-time MSDTC CID reset via " + msdtcExe + L"...");
+
+    DWORD exitCode = 0;
+    DWORD win32Err = ERROR_SUCCESS;
+
+    if (!RunHiddenProcess(msdtcExe, L"-uninstall", exitCode, win32Err)) {
+        logger.Error(L"Failed to run msdtc -uninstall (Win32 error " + std::to_wstring(win32Err) +
+                     L"). Keeping scheduled task for retry on next boot.");
+        return ExitCode::SystemError;
+    }
+    logger.Info(L"msdtc -uninstall exited with code " + std::to_wstring(exitCode) + L".");
+    // Proceed to -install even if -uninstall returned non-zero (e.g., already partially uninstalled
+    // from an earlier retry) so we always ensure MSDTC ends up installed.
+
+    if (!RunHiddenProcess(msdtcExe, L"-install", exitCode, win32Err)) {
+        logger.Error(L"Failed to run msdtc -install (Win32 error " + std::to_wstring(win32Err) +
+                     L"). Keeping scheduled task so MSDTC installation retries on next boot.");
+        return ExitCode::SystemError;
+    }
+    if (exitCode != 0) {
+        logger.Error(L"msdtc -install returned non-zero exit code " + std::to_wstring(exitCode) +
+                     L". Keeping scheduled task so MSDTC installation retries on next boot.");
+        return ExitCode::SystemError;
+    }
+
+    logger.Info(L"msdtc -install succeeded (exit code 0). Removing one-time boot task...");
+    std::uint64_t cleanupErrors = 0;
+    RemoveMsdtcBootTaskIfPresent(false, logger, cleanupErrors);
+    return cleanupErrors == 0 ? ExitCode::Ok : ExitCode::GeneralError;
 }
 
 bool IdentifiersMutator::ShouldRun(const MutationContext& ctx) const {
@@ -317,7 +443,7 @@ ExitCode IdentifiersMutator::Execute(MutationContext& ctx) {
         }
     }
 
-    // 5. MSDTC CID: register one-time boot-triggered SYSTEM task; remove pending task on /REVERT
+    // 5. MSDTC CID: register one-time boot-triggered SYSTEM task -> /MSDTCRESET; remove pending task on /REVERT
     if (!ctx.config.skipMsdtcCid) {
         if (ctx.config.mode == ActionMode::Revert) {
             RemoveMsdtcBootTaskIfPresent(dry, ctx.logger, ctx.stats.errorsEncountered);

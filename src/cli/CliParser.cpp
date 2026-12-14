@@ -173,6 +173,8 @@ CliParseResult CliParser::Parse(const std::vector<std::wstring>& args) {
             cfg.mode = ActionMode::RemoveTracesNow;
         } else if (key == L"/SERVICE") {
             cfg.mode = ActionMode::ServiceWorker;
+        } else if (key == L"/MSDTCRESET") {
+            cfg.mode = ActionMode::MsdtcReset;
         } else if (key == L"/SID" && eqPos != std::wstring::npos) {
             cfg.explicitSid = val;
         } else if (key == L"/COMPNAME" && eqPos != std::wstring::npos) {
@@ -368,7 +370,7 @@ std::optional<std::wstring> CliParser::LookupNameInMapFile(
 
 std::wstring CliParser::GetHelpText() {
     return
-        L"WinSidShift 0.4.0 (x64) - Windows Machine SID & Identity Changer\n"
+        L"WinSidShift 0.4.1 (x64) - Windows Machine SID & Identity Changer\n"
         L"Usage: sidshift64 [options]\n\n"
         L"Main options:\n"
         L"  /COMPNAME=<name>      New computer name ('?' = random hex, '*' = MAC hex)\n"

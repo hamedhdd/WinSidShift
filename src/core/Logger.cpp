@@ -1,5 +1,4 @@
 #include "core/Logger.hpp"
-#include "core/WinHandle.hpp"
 
 #include <windows.h>
 #include <aclapi.h>
@@ -23,7 +22,6 @@ bool IsTrustedInstallerSid(PSID sid) {
     return ::EqualSid(sid, tiSid) != FALSE;
 }
 
-// Strict allowlist of principals allowed to own or modify privileged log directories.
 bool IsTrustedPrincipalSid(PSID sid) {
     if (sid == nullptr || !::IsValidSid(sid)) {
         return false;
@@ -33,9 +31,6 @@ bool IsTrustedPrincipalSid(PSID sid) {
            IsTrustedInstallerSid(sid);
 }
 
-// Verifies a directory's owner and DACL against the strict principal allowlist.
-// When isVolumeRoot is true, only destructive/rename/ACL rights are disallowed (so default
-// Windows C:\ with Authenticated Users:(AD) still passes while rename/delete is blocked).
 bool IsDirectoryStrictlyTrusted(const std::wstring& dirPath, bool isVolumeRoot) {
     const DWORD attrs = ::GetFileAttributesW(dirPath.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
@@ -60,7 +55,7 @@ bool IsDirectoryStrictlyTrusted(const std::wstring& dirPath, bool isVolumeRoot) 
         return false;
     }
     if (dacl == nullptr || !::IsValidAcl(dacl)) {
-        return false; // Null DACL grants Everyone full access
+        return false;
     }
 
     ACL_SIZE_INFORMATION aclInfo{};
@@ -83,8 +78,6 @@ bool IsDirectoryStrictlyTrusted(const std::wstring& dirPath, bool isVolumeRoot) 
         }
         const auto* header = static_cast<const ACE_HEADER*>(rawAce);
 
-        // Inherit-only ACEs (e.g., CREATOR OWNER:(OI)(CI)(IO)(F)) do not grant access
-        // to the directory object itself.
         if ((header->AceFlags & INHERIT_ONLY_ACE) != 0) {
             continue;
         }
@@ -99,6 +92,21 @@ bool IsDirectoryStrictlyTrusted(const std::wstring& dirPath, bool isVolumeRoot) 
     }
 
     return true;
+}
+
+std::string WideToUtf8(const std::wstring& wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    const int needed = ::WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    ::WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), needed, nullptr, nullptr);
+    return out;
 }
 
 } // namespace
@@ -141,8 +149,6 @@ bool LogPathSecurity::IsAdminOnlyLogDestination(const std::wstring& filePath) {
         return false;
     }
 
-    // Verify the direct parent AND every ancestor directory all the way up to the volume root
-    // so no untrusted principal can rename an ancestor and substitute a junction.
     fs::path walk = parent;
     for (;;) {
         const bool isRoot = (walk == walk.root_path());
@@ -164,16 +170,33 @@ bool LogPathSecurity::IsAdminOnlyLogDestination(const std::wstring& filePath) {
 
 ConsoleFileLogger::ConsoleFileLogger(const std::wstring& logFilePath, bool echoToConsole)
     : echoToConsole_(echoToConsole) {
-    if (!logFilePath.empty() && !LogPathSecurity::IsReparsePoint(logFilePath)) {
-        file_.open(logFilePath, std::ios::out | std::ios::app);
+    if (logFilePath.empty()) {
+        return;
     }
-}
 
-ConsoleFileLogger::~ConsoleFileLogger() {
-    if (file_.is_open()) {
-        file_.flush();
-        file_.close();
+    // Open atomically with FILE_FLAG_OPEN_REPARSE_POINT so we never follow a symlink,
+    // then verify FILE_ATTRIBUTE_REPARSE_POINT directly on the open handle (zero TOCTOU).
+    HANDLE raw = ::CreateFileW(
+        logFilePath.c_str(),
+        FILE_APPEND_DATA | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr,
+        OPEN_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+        nullptr);
+    if (raw == INVALID_HANDLE_VALUE) {
+        return;
     }
+    UniqueHandle guard(raw);
+
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!::GetFileInformationByHandle(guard.get(), &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return; // Refuse to write to a reparse point / symlink or directory
+    }
+
+    fileHandle_ = std::move(guard);
 }
 
 std::wstring ConsoleFileLogger::FormatTimestampUtc() {
@@ -207,9 +230,12 @@ void ConsoleFileLogger::Log(LogLevel level, const std::wstring& message) {
             std::wcout << line << L"\n";
         }
     }
-    if (file_.is_open()) {
-        file_ << line << L"\n";
-        file_.flush();
+    if (fileHandle_) {
+        const std::string utf8 = WideToUtf8(line + L"\r\n");
+        if (!utf8.empty()) {
+            DWORD written = 0;
+            ::WriteFile(fileHandle_.get(), utf8.data(), static_cast<DWORD>(utf8.size()), &written, nullptr);
+        }
     }
 }
 
