@@ -1,5 +1,5 @@
 #include "engine/Orchestrator.hpp"
-#include "cli/CliParser.hpp"
+#include "core/WinHandle.hpp"
 #include "engine/ComputerNameMutator.hpp"
 #include "engine/IdentifiersMutator.hpp"
 #include "engine/MachineSidProvider.hpp"
@@ -8,21 +8,32 @@
 #include "engine/StateStore.hpp"
 #include "service/LogonBanner.hpp"
 
+#include <windows.h>
 #include <iostream>
-#include <sstream>
+#include <vector>
 
 namespace winsidshift {
 
 namespace {
 
-std::vector<std::wstring> SplitArgs(const std::wstring& argsLine) {
-    std::vector<std::wstring> out;
-    std::wistringstream iss(argsLine);
-    std::wstring token;
-    while (iss >> token) {
-        out.push_back(token);
+std::wstring ReadRegSzHelper(HKEY root, const wchar_t* subKey, const wchar_t* valueName) {
+    HKEY raw = nullptr;
+    if (::RegOpenKeyExW(root, subKey, 0, KEY_READ | KEY_WOW64_64KEY, &raw) != ERROR_SUCCESS) {
+        return {};
     }
-    return out;
+    UniqueRegKey guard(raw);
+    DWORD type = 0;
+    DWORD size = 0;
+    if (::RegQueryValueExW(guard.get(), valueName, nullptr, &type, nullptr, &size) != ERROR_SUCCESS ||
+        type != REG_SZ || size < sizeof(wchar_t)) {
+        return {};
+    }
+    std::vector<wchar_t> buf((size / sizeof(wchar_t)) + 1, L'\0');
+    if (::RegQueryValueExW(guard.get(), valueName, nullptr, &type,
+                           reinterpret_cast<LPBYTE>(buf.data()), &size) != ERROR_SUCCESS) {
+        return {};
+    }
+    return std::wstring(buf.data());
 }
 
 } // namespace
@@ -30,13 +41,15 @@ std::vector<std::wstring> SplitArgs(const std::wstring& argsLine) {
 Orchestrator::Orchestrator(
     ILogger& logger,
     IStateStore& stateStore,
-    IServiceHost& serviceHost)
+    IServiceHost& serviceHost,
+    bool registerDefaults)
     : logger_(logger), stateStore_(stateStore), serviceHost_(serviceHost) {
-    // Register default Phase 1 mutators in safe execution order (OCP)
-    RegisterMutator(std::make_unique<RegistrySidMutator>());
-    RegisterMutator(std::make_unique<NtfsAclMutator>());
-    RegisterMutator(std::make_unique<ComputerNameMutator>());
-    RegisterMutator(std::make_unique<IdentifiersMutator>());
+    if (registerDefaults) {
+        RegisterMutator(std::make_unique<RegistrySidMutator>());
+        RegisterMutator(std::make_unique<NtfsAclMutator>());
+        RegisterMutator(std::make_unique<ComputerNameMutator>());
+        RegisterMutator(std::make_unique<IdentifiersMutator>());
+    }
 }
 
 void Orchestrator::RegisterMutator(std::unique_ptr<ISystemMutator> mutator) {
@@ -45,39 +58,26 @@ void Orchestrator::RegisterMutator(std::unique_ptr<ISystemMutator> mutator) {
     }
 }
 
-std::wstring Orchestrator::SerializeConfigArgs(const Config& config) {
-    std::wstring args;
-    auto add = [&](const std::wstring& s) {
-        if (!args.empty()) {
-            args.push_back(L' ');
-        }
-        args += s;
-    };
-
-    if (config.mode == ActionMode::Revert) add(L"/REVERT");
-    if (config.mode == ActionMode::Repeat) add(L"/REPEAT");
-    if (config.finishAction == FinishAction::Reboot) add(L"/R");
-    if (config.finishAction == FinishAction::Shutdown) add(L"/S");
-    if (config.noSidChange) add(L"/NS");
-    if (config.removeTracesAfter) add(L"/RMT");
-    if (config.forceUnsupported) add(L"/FF");
-    if (config.skipMachineGuid) add(L"/NMG");
-    if (config.skipMachineId) add(L"/NMID");
-    if (config.skipWsusId) add(L"/NW");
-    if (config.skipDhcpv6Duid) add(L"/NDUID");
-    if (config.skipMsdtcCid) add(L"/NCID");
-    if (config.skipDeviceId) add(L"/NDI");
-    if (config.forceGlobalDeviceId) add(L"/GDID");
-    if (config.skipGlobalDeviceId) add(L"/NGDID");
-    if (config.computerName.has_value()) add(L"/COMPNAME=" + *config.computerName);
-    if (config.computerDescr.has_value()) add(L"/COMPDESCR=" + *config.computerDescr);
-    if (!config.drivesFilter.empty()) add(L"/D=" + config.drivesFilter);
-    if (!config.logFilePath.empty()) add(L"/LOG=" + config.logFilePath);
-    return args;
+void Orchestrator::ClearPreFlightChecks() {
+    preFlight_.Clear();
 }
 
-ExitCode Orchestrator::ExecuteMutationPipeline(const Config& config, const Sid& oldSid, const Sid& newSid) {
-    MutationContext ctx{ config, oldSid, newSid, logger_, {} };
+std::wstring Orchestrator::ReadCurrentMachineGuid() {
+    return ReadRegSzHelper(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Cryptography", L"MachineGuid");
+}
+
+std::wstring Orchestrator::ReadCurrentMachineId() {
+    return ReadRegSzHelper(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\SQMClient", L"MachineId");
+}
+
+ExitCode Orchestrator::ExecuteMutationPipeline(
+    const Config& config,
+    const Sid& oldSid,
+    const Sid& newSid,
+    const std::optional<std::wstring>& restoreGuid,
+    const std::optional<std::wstring>& restoreId,
+    MutationStats& statsOut) {
+    MutationContext ctx{ config, oldSid, newSid, logger_, {}, restoreGuid, restoreId };
 
     for (const auto& mutator : mutators_) {
         if (!mutator->ShouldRun(ctx)) {
@@ -87,10 +87,13 @@ ExitCode Orchestrator::ExecuteMutationPipeline(const Config& config, const Sid& 
         logger_.Info(L"Executing stage: " + mutator->Name());
         const ExitCode rc = mutator->Execute(ctx);
         if (rc != ExitCode::Ok) {
+            statsOut = ctx.stats;
             logger_.Error(L"Stage failed: " + mutator->Name() + L" (code " + std::to_wstring(ToInt(rc)) + L")");
             return rc;
         }
     }
+
+    statsOut = ctx.stats;
 
     logger_.Info(L"=== Summary ===");
     logger_.Info(L"  Old Machine SID       : " + oldSid.ToString());
@@ -102,7 +105,12 @@ ExitCode Orchestrator::ExecuteMutationPipeline(const Config& config, const Sid& 
     logger_.Info(L"  NTFS objects scanned  : " + std::to_wstring(ctx.stats.ntfsObjectsScanned));
     logger_.Info(L"  NTFS ACLs updated     : " + std::to_wstring(ctx.stats.ntfsAclsUpdated));
     logger_.Info(L"  Identifiers reset     : " + std::to_wstring(ctx.stats.identifiersReset));
-    logger_.Info(L"  Non-fatal errors      : " + std::to_wstring(ctx.stats.errorsEncountered));
+    logger_.Info(L"  Errors encountered    : " + std::to_wstring(ctx.stats.errorsEncountered));
+
+    if (ctx.stats.errorsEncountered > 0) {
+        logger_.Warn(L"Completed with " + std::to_wstring(ctx.stats.errorsEncountered) +
+                     L" error(s). Inspect the log before removing recovery traces.");
+    }
     return ExitCode::Ok;
 }
 
@@ -127,35 +135,48 @@ ExitCode Orchestrator::Run(const Config& config, const std::wstring& executableP
         return ExitCode::Ok;
     }
 
-    // Pre-flight checks
+    // Pre-flight checks (strictly read-only)
     const ExitCode preRc = preFlight_.RunAll(config, logger_);
     if (preRc != ExitCode::Ok) {
         return preRc;
     }
 
-    // Determine Old and New Machine SIDs
+    // Determine Old and New Machine SIDs + effective Config
     Sid oldSid;
     Sid newSid;
+    Config effectiveConfig = config;
+    std::optional<std::wstring> restoreGuid;
+    std::optional<std::wstring> restoreId;
+
+    const auto existingState = stateStore_.Load();
 
     if (config.mode == ActionMode::Revert || config.mode == ActionMode::Repeat) {
-        const auto saved = stateStore_.Load();
-        if (!saved.has_value() || saved->oldSid.empty() || saved->newSid.empty()) {
+        if (!existingState.has_value() || existingState->oldSid.empty() || existingState->newSid.empty()) {
             logger_.Error(L"No previous WinSidShift operation found in state store.");
             return ExitCode::NoPreviousChange;
         }
-        auto parsedOld = Sid::FromString(saved->oldSid);
-        auto parsedNew = Sid::FromString(saved->newSid);
+        auto parsedOld = Sid::FromString(existingState->oldSid);
+        auto parsedNew = Sid::FromString(existingState->newSid);
         if (!parsedOld.has_value() || !parsedNew.has_value()) {
             logger_.Error(L"Saved SID state is corrupted.");
             return ExitCode::InvalidSid;
         }
         if (config.mode == ActionMode::Revert) {
-            // Swap: revert from newSid back to oldSid
             oldSid = *parsedNew;
             newSid = *parsedOld;
+            if (!effectiveConfig.computerName.has_value() &&
+                !existingState->oldComputerName.empty() &&
+                existingState->oldComputerName != existingState->newComputerName) {
+                effectiveConfig.computerName = existingState->oldComputerName;
+            }
+            if (!existingState->savedMachineGuid.empty()) {
+                restoreGuid = existingState->savedMachineGuid;
+            }
+            if (!existingState->savedMachineId.empty()) {
+                restoreId = existingState->savedMachineId;
+            }
             logger_.Info(L"Prepared /REVERT: " + oldSid.ToString() + L" -> " + newSid.ToString());
         } else {
-            // Repeat: re-apply oldSid -> newSid
             oldSid = *parsedOld;
             newSid = *parsedNew;
             logger_.Info(L"Prepared /REPEAT: " + oldSid.ToString() + L" -> " + newSid.ToString());
@@ -188,20 +209,26 @@ ExitCode Orchestrator::Run(const Config& config, const std::wstring& executableP
 
     logger_.Info(L"Current Machine SID : " + oldSid.ToString());
     logger_.Info(L"Target Machine SID  : " + newSid.ToString());
-    if (config.computerName.has_value()) {
-        logger_.Info(L"Target Computer Name: " + *config.computerName);
+    if (effectiveConfig.computerName.has_value()) {
+        logger_.Info(L"Target Computer Name: " + *effectiveConfig.computerName);
     }
 
     // Dry-run executes directly in-process with zero mutations
-    if (config.dryRun) {
+    if (effectiveConfig.dryRun) {
         logger_.Info(L"Running in /DRYRUN simulation mode (no system state will be modified).");
-        return ExecuteMutationPipeline(config, oldSid, newSid);
+        if (!serviceHost_.IsRunningAsSystem()) {
+            logger_.Warn(L"Note: /DRYRUN is running as Administrator, not NT AUTHORITY\\SYSTEM. "
+                         L"HKLM\\SAM, HKLM\\SECURITY, and offline user hives (NTUSER.DAT) require SYSTEM "
+                         L"access and are not included in Administrator dry-run counts.");
+        }
+        MutationStats stats{};
+        return ExecuteMutationPipeline(effectiveConfig, oldSid, newSid, restoreGuid, restoreId, stats);
     }
 
     // Confirmation prompt unless /F is specified
-    if (!config.forceNoPrompt) {
+    if (!effectiveConfig.forceNoPrompt) {
         std::wcout << L"\nWARNING: WinSidShift will log you off, change the machine SID in the background,\n"
-                   << L"and " << (config.finishAction == FinishAction::Reboot ? L"REBOOT" : L"SHUT DOWN")
+                   << L"and " << (effectiveConfig.finishAction == FinishAction::Reboot ? L"REBOOT" : L"SHUT DOWN")
                    << L" this computer when finished.\n"
                    << L"Ensure you have a verified full disk backup before continuing.\n"
                    << L"Type YES to proceed: ";
@@ -213,18 +240,27 @@ ExitCode Orchestrator::Run(const Config& config, const std::wstring& executableP
         }
     }
 
-    // Persist state before launching background service
-    OperationState state;
-    if (auto existing = stateStore_.Load(); existing.has_value()) {
-        state = *existing;
+    // Persist structured state before launching background service.
+    // Preserve prior OldSid/NewSid revert info when running /NS (name-only) so we never clobber it.
+    OperationState state = existingState.value_or(OperationState{});
+    if (!effectiveConfig.noSidChange) {
+        if (effectiveConfig.mode == ActionMode::Normal) {
+            state.oldSid = oldSid.ToString();
+            state.newSid = newSid.ToString();
+            state.oldComputerName = MachineSidProvider::GetCurrentComputerName();
+            state.newComputerName = effectiveConfig.computerName.value_or(state.oldComputerName);
+            state.savedMachineGuid = ReadCurrentMachineGuid();
+            state.savedMachineId = ReadCurrentMachineId();
+        }
+    } else if (state.oldSid.empty()) {
+        state.oldSid = oldSid.ToString();
+        state.newSid = newSid.ToString();
     }
-    state.oldSid = oldSid.ToString();
-    state.newSid = newSid.ToString();
+
     state.status = L"InProgress";
-    state.oldComputerName = MachineSidProvider::GetCurrentComputerName();
-    state.newComputerName = config.computerName.value_or(state.oldComputerName);
     state.startedUtc = RegistryStateStore::CurrentUtcIso8601();
-    state.pendingArgs = SerializeConfigArgs(config);
+    state.hasPendingConfig = true;
+    state.pendingConfig = effectiveConfig;
 
     LogonBanner::Activate(state, logger_);
     if (!stateStore_.Save(state)) {
@@ -233,7 +269,7 @@ ExitCode Orchestrator::Run(const Config& config, const std::wstring& executableP
         return ExitCode::SystemError;
     }
 
-    // Hand off execution to temporary LocalSystem service (needed for SAM/SECURITY hive writes)
+    // Hand off execution to temporary LocalSystem service (needed for SAM/SECURITY and offline user hives)
     return serviceHost_.InstallAndLaunchWorker(executablePath, L"/SERVICE", logger_);
 }
 
@@ -248,44 +284,61 @@ ExitCode Orchestrator::RunServiceWorker() {
     PrivilegeCheck::EnablePrivilege(SE_SHUTDOWN_NAME);
 
     auto stateOpt = stateStore_.Load();
-    if (!stateOpt.has_value()) {
-        logger_.Error(L"Service worker could not load saved state from HKLM\\Software\\WinSidShift.");
+    if (!stateOpt.has_value() || !stateOpt->hasPendingConfig) {
+        logger_.Error(L"Service worker could not load structured pending configuration from state store.");
+        LogonBanner::Restore(stateOpt, logger_);
         serviceHost_.UninstallService(logger_);
         return ExitCode::NoPreviousChange;
     }
     OperationState state = *stateOpt;
-
-    // Reconstruct Config from saved PendingArgs
-    auto parsed = CliParser::Parse(SplitArgs(state.pendingArgs));
-    Config config = parsed.config;
+    Config config = state.pendingConfig;
     config.forceNoPrompt = true;
 
-    auto oldSidOpt = Sid::FromString(state.oldSid);
-    auto newSidOpt = Sid::FromString(state.newSid);
-    if (!oldSidOpt.has_value() || !newSidOpt.has_value()) {
+    auto savedOldOpt = Sid::FromString(state.oldSid);
+    auto savedNewOpt = Sid::FromString(state.newSid);
+    if (!savedOldOpt.has_value() || !savedNewOpt.has_value()) {
         logger_.Error(L"Invalid saved SIDs in service worker.");
+        state.status = L"Failed";
+        state.hasPendingConfig = false;
+        stateStore_.Save(state);
         LogonBanner::Restore(state, logger_);
         serviceHost_.UninstallService(logger_);
         return ExitCode::InvalidSid;
     }
 
-    // Log off interactive sessions so user hives are flushed and idle
+    Sid runOldSid = (config.mode == ActionMode::Revert) ? *savedNewOpt : *savedOldOpt;
+    Sid runNewSid = (config.mode == ActionMode::Revert) ? *savedOldOpt : *savedNewOpt;
+
+    std::optional<std::wstring> restoreGuid;
+    std::optional<std::wstring> restoreId;
+    if (config.mode == ActionMode::Revert) {
+        if (!state.savedMachineGuid.empty()) restoreGuid = state.savedMachineGuid;
+        if (!state.savedMachineId.empty())   restoreId = state.savedMachineId;
+    }
+
+    // Log off interactive sessions so user hives (NTUSER.DAT / UsrClass.dat) are flushed and idle
     serviceHost_.LogoffInteractiveUsers(logger_);
 
     // Execute all registered mutators
-    const ExitCode rc = ExecuteMutationPipeline(config, *oldSidOpt, *newSidOpt);
+    MutationStats stats{};
+    const ExitCode rc = ExecuteMutationPipeline(config, runOldSid, runNewSid, restoreGuid, restoreId, stats);
 
     state.completedUtc = RegistryStateStore::CurrentUtcIso8601();
-    state.status = (rc == ExitCode::Ok)
-        ? (config.mode == ActionMode::Revert ? L"Reverted" : L"Completed")
-        : L"Failed";
+    state.hasPendingConfig = false;
+    if (rc != ExitCode::Ok) {
+        state.status = L"Failed";
+    } else if (stats.errorsEncountered > 0) {
+        state.status = L"CompletedWithErrors";
+    } else {
+        state.status = (config.mode == ActionMode::Revert) ? L"Reverted" : L"Completed";
+    }
     stateStore_.Save(state);
 
     // Restore logon banner
     LogonBanner::Restore(state, logger_);
 
-    // Optionally remove traces if /RMT was requested
-    if (rc == ExitCode::Ok && config.removeTracesAfter) {
+    // Optionally remove traces only if /RMT was requested AND completed cleanly with zero errors
+    if (rc == ExitCode::Ok && stats.errorsEncountered == 0 && config.removeTracesAfter) {
         stateStore_.Clear();
     }
 
@@ -297,7 +350,7 @@ ExitCode Orchestrator::RunServiceWorker() {
         serviceHost_.TriggerPowerAction(config.finishAction, logger_);
     }
 
-    return rc;
+    return (rc == ExitCode::Ok && stats.errorsEncountered > 0) ? ExitCode::GeneralError : rc;
 }
 
 } // namespace winsidshift

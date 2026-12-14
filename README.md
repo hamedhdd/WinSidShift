@@ -21,15 +21,15 @@ A standalone native C++20 (Win32) Windows Machine SID and post-clone identity ch
   - Generates 96-bit machine domain SIDs (`S-1-5-21-a-b-c`) via Windows CNG (`BCryptGenRandom`)
   - Supports explicit `/SID=S-1-5-21-a-b-c`
 - **Core Mutation Pipeline** (modular `ISystemMutator` pipeline):
-  - **Registry & SAM/SECURITY**: Walks `SAM`, `SECURITY`, `SYSTEM`, `SOFTWARE`, `HKU\.DEFAULT`, and loaded user hives; rewrites key Security Descriptors (Owner/Group/DACL/SACL), binary SID occurrences, string SID occurrences (`REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`), and SID-named subkeys (e.g., `ProfileList\<SID>`).
-  - **NTFS Permissions**: Iterative DFS over local fixed ACL-capable drives (filtered by `/D=`), skipping reparse points/junctions, rewriting Owner/Group/DACL/SACL while preserving RIDs and inheritance flags.
+  - **Registry & SAM/SECURITY & Offline User Hives**: Walks `SAM`, `SECURITY`, `SYSTEM`, `SOFTWARE`, `HKU\.DEFAULT`, loaded user hives, **and mounts/unloads offline local user hives (`NTUSER.DAT` & `UsrClass.dat`) via `RegLoadKeyW`** after logoff; snapshots values before writing, skips registry symbolic links (`CurrentControlSet`, `SECURITY\SAM`), uses `REG_OPTION_BACKUP_RESTORE` for TrustedInstaller-owned keys, and rewrites Owner/Group/DACL/SACL, binary/string SIDs, and SID-named subkeys.
+  - **NTFS Permissions**: Iterative DFS over local fixed ACL-capable drives (filtered by `/D=`), skipping reparse points/junctions, using non-propagating `GetKernelObjectSecurity`/`SetKernelObjectSecurity` (`FILE_FLAG_BACKUP_SEMANTICS`) to rewrite Owner/Group/DACL/SACL in $O(1)$ per object.
   - **Computer Name & Description**: Updates DNS hostname, NetBIOS name, `Tcpip\Parameters`, and `LanmanServer` comment (`/COMPNAME=`, `/COMPDESCR=`, `/CNMF=`, with `?` random hex and `*` MAC address expansion).
   - **Machine Identifiers**: Resets `MachineGuid` (`/NMG`), SQM `MachineId` (`/NMID`), WSUS `SusClientId` (`/NW`), DHCPv6 `Dhcpv6DUID` (`/NDUID`), MSDTC CID (`/NCID`), IdentityCRL Device ID (`/NDI`), and optional Global Device ID (`/GDID` / `/NGDID`).
 - **Temporary `LocalSystem` Service & Logon Banner**:
   - Installs a quoted temporary service (`WinSidShiftSvc`), activates the logon-screen warning banner (`LegalNoticeCaption` / `LegalNoticeText`), logs off interactive sessions, runs mutations as `NT AUTHORITY\SYSTEM`, restores the banner, removes the service, and triggers `/R` (reboot) or `/S` (shutdown).
 - **Recovery & Audit**:
   - Persists state under `HKLM\SOFTWARE\WinSidShift` enabling `/REVERT`, `/REPEAT`, `/CLEARMSG`, `/RMT`, and `/RMTNOW`.
-  - `/DRYRUN` executes a complete read-only audit and prints exact counts without modifying system state.
+  - `/DRYRUN` executes a read-only simulation in-process without modifying system state (note: when run as Administrator rather than `NT AUTHORITY\SYSTEM`, `HKLM\SAM`, `HKLM\SECURITY`, and offline `NTUSER.DAT` hives cannot be read and are excluded from counts).
 
 ---
 

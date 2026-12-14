@@ -31,22 +31,34 @@ ExitCode ComputerNameMutator::Execute(MutationContext& ctx) {
         ctx.logger.Info(L"Setting computer name to: " + newName +
                         std::wstring(ctx.config.dryRun ? L" [DRY-RUN]" : L""));
         if (!ctx.config.dryRun) {
+            bool allOk = true;
             if (!::SetComputerNameExW(ComputerNamePhysicalDnsHostname, newName.c_str())) {
-                ctx.logger.Warn(L"SetComputerNameExW(DnsHostname) returned error " + std::to_wstring(::GetLastError()));
+                ctx.logger.Error(L"SetComputerNameExW(DnsHostname) failed (error " + std::to_wstring(::GetLastError()) + L")");
+                allOk = false;
             }
-            // NetBIOS name is truncated to 15 characters if DNS name is longer
             const std::wstring netbios = newName.size() > 15 ? newName.substr(0, 15) : newName;
-            ::SetComputerNameExW(ComputerNamePhysicalNetBIOS, netbios.c_str());
-
-            SetRegSz(HKEY_LOCAL_MACHINE,
-                     L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
-                     L"ComputerName", netbios);
-            SetRegSz(HKEY_LOCAL_MACHINE,
-                     L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-                     L"NV Hostname", newName);
-            SetRegSz(HKEY_LOCAL_MACHINE,
-                     L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
-                     L"Hostname", newName);
+            if (!::SetComputerNameExW(ComputerNamePhysicalNetBIOS, netbios.c_str())) {
+                ctx.logger.Error(L"SetComputerNameExW(NetBIOS) failed (error " + std::to_wstring(::GetLastError()) + L")");
+                allOk = false;
+            }
+            if (!SetRegSz(HKEY_LOCAL_MACHINE,
+                          L"SYSTEM\\CurrentControlSet\\Control\\ComputerName\\ComputerName",
+                          L"ComputerName", netbios)) {
+                allOk = false;
+            }
+            if (!SetRegSz(HKEY_LOCAL_MACHINE,
+                          L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
+                          L"NV Hostname", newName)) {
+                allOk = false;
+            }
+            if (!SetRegSz(HKEY_LOCAL_MACHINE,
+                          L"SYSTEM\\CurrentControlSet\\Services\\Tcpip\\Parameters",
+                          L"Hostname", newName)) {
+                allOk = false;
+            }
+            if (!allOk) {
+                ++ctx.stats.errorsEncountered;
+            }
         }
     }
 
@@ -55,9 +67,12 @@ ExitCode ComputerNameMutator::Execute(MutationContext& ctx) {
         ctx.logger.Info(L"Setting computer description to: " + descr +
                         std::wstring(ctx.config.dryRun ? L" [DRY-RUN]" : L""));
         if (!ctx.config.dryRun) {
-            SetRegSz(HKEY_LOCAL_MACHINE,
-                     L"SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters",
-                     L"srvcomment", descr);
+            if (!SetRegSz(HKEY_LOCAL_MACHINE,
+                          L"SYSTEM\\CurrentControlSet\\Services\\LanmanServer\\Parameters",
+                          L"srvcomment", descr)) {
+                ctx.logger.Error(L"Failed to write LanmanServer\\Parameters\\srvcomment.");
+                ++ctx.stats.errorsEncountered;
+            }
         }
     }
 

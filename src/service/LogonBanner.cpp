@@ -35,16 +35,31 @@ bool WritePolicySz(HKEY key, const wchar_t* valueName, const std::wstring& val) 
 } // namespace
 
 bool LogonBanner::Activate(OperationState& state, ILogger& logger) {
+    return ActivateAt(HKEY_LOCAL_MACHINE, kPoliciesSystemPath, state, logger);
+}
+
+bool LogonBanner::Restore(const std::optional<OperationState>& state, ILogger& logger) {
+    return RestoreAt(HKEY_LOCAL_MACHINE, kPoliciesSystemPath, state, logger);
+}
+
+bool LogonBanner::ActivateAt(HKEY root, const wchar_t* subKeyPath, OperationState& state, ILogger& logger) {
     HKEY rawKey = nullptr;
-    if (::RegCreateKeyExW(HKEY_LOCAL_MACHINE, kPoliciesSystemPath, 0, nullptr, REG_OPTION_NON_VOLATILE,
+    if (::RegCreateKeyExW(root, subKeyPath, 0, nullptr, REG_OPTION_NON_VOLATILE,
                           KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, nullptr, &rawKey, nullptr) != ERROR_SUCCESS) {
         logger.Warn(L"Could not open Policies\\System key to set logon banner.");
         return false;
     }
     UniqueRegKey key(rawKey);
 
-    state.savedLegalNoticeCaption = ReadPolicySz(key.get(), L"legalnoticecaption");
-    state.savedLegalNoticeText = ReadPolicySz(key.get(), L"legalnoticetext");
+    const std::wstring currentCaption = ReadPolicySz(key.get(), L"legalnoticecaption");
+    const std::wstring currentText = ReadPolicySz(key.get(), L"legalnoticetext");
+
+    // Crash-recovery guard: never overwrite saved original banner with WinSidShift's own banner!
+    const bool alreadyOurBanner = (currentCaption == kDefaultCaption) || (currentText == kDefaultMessage);
+    if (!alreadyOurBanner) {
+        state.savedLegalNoticeCaption = currentCaption;
+        state.savedLegalNoticeText = currentText;
+    }
 
     const bool ok1 = WritePolicySz(key.get(), L"legalnoticecaption", kDefaultCaption);
     const bool ok2 = WritePolicySz(key.get(), L"legalnoticetext", kDefaultMessage);
@@ -56,17 +71,23 @@ bool LogonBanner::Activate(OperationState& state, ILogger& logger) {
     return false;
 }
 
-bool LogonBanner::Restore(const std::optional<OperationState>& state, ILogger& logger) {
+bool LogonBanner::RestoreAt(HKEY root, const wchar_t* subKeyPath, const std::optional<OperationState>& state, ILogger& logger) {
     HKEY rawKey = nullptr;
-    if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kPoliciesSystemPath, 0,
+    if (::RegOpenKeyExW(root, subKeyPath, 0,
                         KEY_WRITE | KEY_WOW64_64KEY, &rawKey) != ERROR_SUCCESS) {
         logger.Warn(L"Could not open Policies\\System key to clear logon banner.");
         return false;
     }
     UniqueRegKey key(rawKey);
 
-    const std::wstring cap = state.has_value() ? state->savedLegalNoticeCaption : L"";
-    const std::wstring txt = state.has_value() ? state->savedLegalNoticeText : L"";
+    std::wstring cap = state.has_value() ? state->savedLegalNoticeCaption : L"";
+    std::wstring txt = state.has_value() ? state->savedLegalNoticeText : L"";
+
+    // Defensive check: never "restore" WinSidShift's own warning banner
+    if (cap == kDefaultCaption || txt == kDefaultMessage) {
+        cap.clear();
+        txt.clear();
+    }
 
     const bool ok1 = WritePolicySz(key.get(), L"legalnoticecaption", cap);
     const bool ok2 = WritePolicySz(key.get(), L"legalnoticetext", txt);

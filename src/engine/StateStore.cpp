@@ -8,6 +8,21 @@ namespace winsidshift {
 
 namespace {
 
+constexpr DWORD kFlagNoSidChange         = 1u << 0;
+constexpr DWORD kFlagRemoveTracesAfter   = 1u << 1;
+constexpr DWORD kFlagForceUnsupported    = 1u << 2;
+constexpr DWORD kFlagSkipMachineGuid     = 1u << 3;
+constexpr DWORD kFlagSkipMachineId       = 1u << 4;
+constexpr DWORD kFlagSkipWsusId          = 1u << 5;
+constexpr DWORD kFlagSkipDhcpv6Duid      = 1u << 6;
+constexpr DWORD kFlagSkipMsdtcCid        = 1u << 7;
+constexpr DWORD kFlagSkipDeviceId        = 1u << 8;
+constexpr DWORD kFlagForceGlobalDeviceId = 1u << 9;
+constexpr DWORD kFlagSkipGlobalDeviceId  = 1u << 10;
+constexpr DWORD kFlagHasComputerName     = 1u << 11;
+constexpr DWORD kFlagHasComputerDescr    = 1u << 12;
+constexpr DWORD kFlagHasPendingConfig    = 1u << 13;
+
 std::wstring ReadRegString(HKEY key, const wchar_t* valueName) {
     DWORD type = 0;
     DWORD byteSize = 0;
@@ -26,6 +41,16 @@ std::wstring ReadRegString(HKEY key, const wchar_t* valueName) {
     return std::wstring(buf.data());
 }
 
+bool ReadRegDword(HKEY key, const wchar_t* valueName, DWORD& outVal) {
+    DWORD type = 0;
+    DWORD size = sizeof(DWORD);
+    if (::RegQueryValueExW(key, valueName, nullptr, &type,
+                           reinterpret_cast<LPBYTE>(&outVal), &size) != ERROR_SUCCESS) {
+        return false;
+    }
+    return type == REG_DWORD;
+}
+
 bool WriteRegString(HKEY key, const wchar_t* valueName, const std::wstring& value) {
     const DWORD byteSize = static_cast<DWORD>((value.size() + 1) * sizeof(wchar_t));
     return ::RegSetValueExW(
@@ -35,6 +60,16 @@ bool WriteRegString(HKEY key, const wchar_t* valueName, const std::wstring& valu
         REG_SZ,
         reinterpret_cast<const BYTE*>(value.c_str()),
         byteSize) == ERROR_SUCCESS;
+}
+
+bool WriteRegDword(HKEY key, const wchar_t* valueName, DWORD value) {
+    return ::RegSetValueExW(
+        key,
+        valueName,
+        0,
+        REG_DWORD,
+        reinterpret_cast<const BYTE*>(&value),
+        sizeof(DWORD)) == ERROR_SUCCESS;
 }
 
 } // namespace
@@ -59,9 +94,48 @@ std::optional<OperationState> RegistryStateStore::Load() const {
     st.completedUtc = ReadRegString(key.get(), L"CompletedUtc");
     st.savedLegalNoticeCaption = ReadRegString(key.get(), L"SavedLegalNoticeCaption");
     st.savedLegalNoticeText = ReadRegString(key.get(), L"SavedLegalNoticeText");
-    st.pendingArgs = ReadRegString(key.get(), L"PendingArgs");
+    st.savedMachineGuid = ReadRegString(key.get(), L"SavedMachineGuid");
+    st.savedMachineId = ReadRegString(key.get(), L"SavedMachineId");
 
-    if (st.oldSid.empty() && st.newSid.empty() && st.status.empty()) {
+    DWORD flags = 0;
+    if (ReadRegDword(key.get(), L"CfgFlags", flags) && (flags & kFlagHasPendingConfig) != 0) {
+        st.hasPendingConfig = true;
+        Config& cfg = st.pendingConfig;
+
+        DWORD modeVal = 0;
+        if (ReadRegDword(key.get(), L"CfgActionMode", modeVal) &&
+            modeVal <= static_cast<DWORD>(ActionMode::ShowHelp)) {
+            cfg.mode = static_cast<ActionMode>(modeVal);
+        }
+        DWORD finishVal = 0;
+        if (ReadRegDword(key.get(), L"CfgFinishAction", finishVal) &&
+            finishVal <= static_cast<DWORD>(FinishAction::None)) {
+            cfg.finishAction = static_cast<FinishAction>(finishVal);
+        }
+
+        cfg.noSidChange         = (flags & kFlagNoSidChange) != 0;
+        cfg.removeTracesAfter   = (flags & kFlagRemoveTracesAfter) != 0;
+        cfg.forceUnsupported    = (flags & kFlagForceUnsupported) != 0;
+        cfg.skipMachineGuid     = (flags & kFlagSkipMachineGuid) != 0;
+        cfg.skipMachineId       = (flags & kFlagSkipMachineId) != 0;
+        cfg.skipWsusId          = (flags & kFlagSkipWsusId) != 0;
+        cfg.skipDhcpv6Duid      = (flags & kFlagSkipDhcpv6Duid) != 0;
+        cfg.skipMsdtcCid        = (flags & kFlagSkipMsdtcCid) != 0;
+        cfg.skipDeviceId        = (flags & kFlagSkipDeviceId) != 0;
+        cfg.forceGlobalDeviceId = (flags & kFlagForceGlobalDeviceId) != 0;
+        cfg.skipGlobalDeviceId  = (flags & kFlagSkipGlobalDeviceId) != 0;
+
+        if ((flags & kFlagHasComputerName) != 0) {
+            cfg.computerName = ReadRegString(key.get(), L"CfgComputerName");
+        }
+        if ((flags & kFlagHasComputerDescr) != 0) {
+            cfg.computerDescr = ReadRegString(key.get(), L"CfgComputerDescr");
+        }
+        cfg.drivesFilter = ReadRegString(key.get(), L"CfgDrivesFilter");
+        cfg.logFilePath = ReadRegString(key.get(), L"CfgLogFilePath");
+    }
+
+    if (st.oldSid.empty() && st.newSid.empty() && st.status.empty() && !st.hasPendingConfig) {
         return std::nullopt;
     }
     return st;
@@ -85,7 +159,35 @@ bool RegistryStateStore::Save(const OperationState& state) {
     ok &= WriteRegString(key.get(), L"CompletedUtc", state.completedUtc);
     ok &= WriteRegString(key.get(), L"SavedLegalNoticeCaption", state.savedLegalNoticeCaption);
     ok &= WriteRegString(key.get(), L"SavedLegalNoticeText", state.savedLegalNoticeText);
-    ok &= WriteRegString(key.get(), L"PendingArgs", state.pendingArgs);
+    ok &= WriteRegString(key.get(), L"SavedMachineGuid", state.savedMachineGuid);
+    ok &= WriteRegString(key.get(), L"SavedMachineId", state.savedMachineId);
+
+    DWORD flags = 0;
+    if (state.hasPendingConfig) {
+        const Config& cfg = state.pendingConfig;
+        flags |= kFlagHasPendingConfig;
+        if (cfg.noSidChange)         flags |= kFlagNoSidChange;
+        if (cfg.removeTracesAfter)   flags |= kFlagRemoveTracesAfter;
+        if (cfg.forceUnsupported)    flags |= kFlagForceUnsupported;
+        if (cfg.skipMachineGuid)     flags |= kFlagSkipMachineGuid;
+        if (cfg.skipMachineId)       flags |= kFlagSkipMachineId;
+        if (cfg.skipWsusId)          flags |= kFlagSkipWsusId;
+        if (cfg.skipDhcpv6Duid)      flags |= kFlagSkipDhcpv6Duid;
+        if (cfg.skipMsdtcCid)        flags |= kFlagSkipMsdtcCid;
+        if (cfg.skipDeviceId)        flags |= kFlagSkipDeviceId;
+        if (cfg.forceGlobalDeviceId) flags |= kFlagForceGlobalDeviceId;
+        if (cfg.skipGlobalDeviceId)  flags |= kFlagSkipGlobalDeviceId;
+        if (cfg.computerName.has_value())  flags |= kFlagHasComputerName;
+        if (cfg.computerDescr.has_value()) flags |= kFlagHasComputerDescr;
+
+        ok &= WriteRegDword(key.get(), L"CfgActionMode", static_cast<DWORD>(cfg.mode));
+        ok &= WriteRegDword(key.get(), L"CfgFinishAction", static_cast<DWORD>(cfg.finishAction));
+        ok &= WriteRegString(key.get(), L"CfgComputerName", cfg.computerName.value_or(L""));
+        ok &= WriteRegString(key.get(), L"CfgComputerDescr", cfg.computerDescr.value_or(L""));
+        ok &= WriteRegString(key.get(), L"CfgDrivesFilter", cfg.drivesFilter);
+        ok &= WriteRegString(key.get(), L"CfgLogFilePath", cfg.logFilePath);
+    }
+    ok &= WriteRegDword(key.get(), L"CfgFlags", flags);
     return ok;
 }
 

@@ -69,12 +69,14 @@ WinSidShift/
 |---|---|---|
 | `OldSid` | `REG_SZ` | Machine SID before mutation (`S-1-5-21-a-b-c`) |
 | `NewSid` | `REG_SZ` | Target machine SID (`S-1-5-21-x-y-z`) |
-| `Status` | `REG_SZ` | `InProgress`, `Completed`, `Reverted`, or `Failed` |
+| `Status` | `REG_SZ` | `InProgress`, `Completed`, `CompletedWithErrors`, `Reverted`, or `Failed` |
 | `OldComputerName` | `REG_SZ` | Computer name prior to run |
 | `NewComputerName` | `REG_SZ` | Target computer name |
 | `StartedUtc` / `CompletedUtc` | `REG_SZ` | ISO-8601 UTC timestamps |
 | `SavedLegalNoticeCaption` / `SavedLegalNoticeText` | `REG_SZ` | Original logon banner values restored on completion or `/CLEARMSG` |
-| `PendingArgs` | `REG_SZ` | Serialized switches passed to the `LocalSystem` service worker |
+| `SavedMachineGuid` / `SavedMachineId` | `REG_SZ` | Original identifiers restored on `/REVERT` |
+| `CfgFlags` / `CfgActionMode` / `CfgFinishAction` | `REG_DWORD` | Structured config flags and action/finish modes for service worker |
+| `CfgComputerName` / `CfgComputerDescr` / `CfgDrivesFilter` / `CfgLogFilePath` | `REG_SZ` | Structured string options (preserves spaces without token splitting) |
 
 ---
 

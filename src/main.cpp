@@ -24,6 +24,19 @@ std::wstring GetCurrentExecutablePath() {
     }
 }
 
+std::wstring GetDefaultServiceLogPath() {
+    wchar_t winDir[MAX_PATH]{};
+    const UINT len = ::GetWindowsDirectoryW(winDir, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::wstring path(winDir, len);
+        if (!path.empty() && path.back() != L'\\') {
+            path.push_back(L'\\');
+        }
+        return path + L"Temp\\WinSidShift.log";
+    }
+    return L"C:\\Windows\\Temp\\WinSidShift.log";
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t* argv[]) {
@@ -42,10 +55,14 @@ int wmain(int argc, wchar_t* argv[]) {
 
     // Service worker mode: launched by Windows Service Control Manager
     if (parsed.config.mode == ActionMode::ServiceWorker) {
-        const std::wstring defaultSvcLog = L"C:\\Windows\\Temp\\WinSidShift.log";
         return TempServiceHost::RunServiceDispatcher([&]() -> ExitCode {
-            ConsoleFileLogger logger(defaultSvcLog, false);
             RegistryStateStore stateStore;
+            std::wstring svcLogPath = GetDefaultServiceLogPath();
+            if (auto saved = stateStore.Load(); saved.has_value() &&
+                saved->hasPendingConfig && !saved->pendingConfig.logFilePath.empty()) {
+                svcLogPath = saved->pendingConfig.logFilePath;
+            }
+            ConsoleFileLogger logger(svcLogPath, false);
             TempServiceHost serviceHost;
             Orchestrator orchestrator(logger, stateStore, serviceHost);
             return orchestrator.RunServiceWorker();

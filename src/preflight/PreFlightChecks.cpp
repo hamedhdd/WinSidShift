@@ -227,17 +227,18 @@ PreFlightResult PendingRebootCheck::Evaluate(const Config& config, ILogger& /*lo
     return res;
 }
 
-PreFlightResult UcpdCheck::Evaluate(const Config& config, ILogger& logger) {
+PreFlightResult UcpdCheck::Evaluate(const Config& config, ILogger& /*logger*/) {
     PreFlightResult res;
     res.checkName = Name();
 
+    // Strictly read-only: never stops or modifies the UCPD service during pre-flight.
     UniqueScHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
     if (!scm) {
         res.message = L"UCPD check skipped (could not open SCM).";
         return res;
     }
 
-    UniqueScHandle svc(::OpenServiceW(scm.get(), L"UCPD", SERVICE_QUERY_STATUS | SERVICE_STOP));
+    UniqueScHandle svc(::OpenServiceW(scm.get(), L"UCPD", SERVICE_QUERY_STATUS));
     if (!svc) {
         res.message = L"UCPD driver not present.";
         return res;
@@ -245,16 +246,10 @@ PreFlightResult UcpdCheck::Evaluate(const Config& config, ILogger& logger) {
 
     SERVICE_STATUS status{};
     if (::QueryServiceStatus(svc.get(), &status) && status.dwCurrentState == SERVICE_RUNNING) {
-        if (!config.dryRun) {
-            SERVICE_STATUS stopStatus{};
-            if (::ControlService(svc.get(), SERVICE_CONTROL_STOP, &stopStatus)) {
-                logger.Info(L"Stopped UCPD driver service; a reboot is required before proceeding.");
-            }
-        }
         res.passed = config.dryRun || config.forceUnsupported;
         res.isWarningOnly = res.passed;
         res.exitCode = ExitCode::RebootNeededUcpd;
-        res.message = L"UCPD driver is active. Stop/disable UCPD and reboot first.";
+        res.message = L"UCPD driver is active. Disable/stop UCPD (sc config UCPD start= disabled) and reboot first.";
         return res;
     }
 

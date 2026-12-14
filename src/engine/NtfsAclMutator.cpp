@@ -3,7 +3,6 @@
 #include "core/WinHandle.hpp"
 
 #include <windows.h>
-#include <aclapi.h>
 #include <cwctype>
 
 namespace winsidshift {
@@ -36,7 +35,6 @@ std::vector<std::wstring> NtfsAclMutator::EnumerateTargetDrives(const Config& co
             continue;
         }
 
-        // Verify filesystem supports persistent ACLs (e.g., NTFS / ReFS)
         DWORD fsFlags = 0;
         if (::GetVolumeInformationW(rootPath.c_str(), nullptr, 0, nullptr, nullptr, &fsFlags, nullptr, 0)) {
             if ((fsFlags & FILE_PERSISTENT_ACLS) != 0) {
@@ -50,73 +48,72 @@ std::vector<std::wstring> NtfsAclMutator::EnumerateTargetDrives(const Config& co
 void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationContext& ctx) {
     ++ctx.stats.ntfsObjectsScanned;
 
-    PSECURITY_DESCRIPTOR rawSd = nullptr;
-    const SECURITY_INFORMATION reqInfo =
-        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    const DWORD shareFlags = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const DWORD openFlags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
 
-    DWORD status = ::GetNamedSecurityInfoW(
-        fullPath.c_str(),
-        SE_FILE_OBJECT,
-        reqInfo,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        &rawSd);
-    if (status != ERROR_SUCCESS || rawSd == nullptr) {
+    bool hasSaclAccess = false;
+    HANDLE rawHandle = INVALID_HANDLE_VALUE;
+
+    if (ctx.config.dryRun) {
+        rawHandle = ::CreateFileW(fullPath.c_str(), READ_CONTROL | ACCESS_SYSTEM_SECURITY,
+                                  shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
+        if (rawHandle != INVALID_HANDLE_VALUE) {
+            hasSaclAccess = true;
+        } else {
+            rawHandle = ::CreateFileW(fullPath.c_str(), READ_CONTROL,
+                                      shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
+        }
+    } else {
+        const DWORD fullDesired = READ_CONTROL | WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY;
+        rawHandle = ::CreateFileW(fullPath.c_str(), fullDesired,
+                                  shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
+        if (rawHandle != INVALID_HANDLE_VALUE) {
+            hasSaclAccess = true;
+        } else {
+            rawHandle = ::CreateFileW(fullPath.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+                                      shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
+        }
+    }
+
+    if (rawHandle == INVALID_HANDLE_VALUE) {
+        ++ctx.stats.errorsEncountered;
         return;
     }
-    UniqueLocalMem<void> sdGuard(rawSd);
+    UniqueHandle fileGuard(rawHandle);
 
-    auto rewritten = SecurityDescriptorRewriter::Rewrite(rawSd, ctx.oldMachineSid, ctx.newMachineSid);
-    if (!rewritten.ok || !rewritten.modified) {
+    SECURITY_INFORMATION reqInfo =
+        OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    if (hasSaclAccess) {
+        reqInfo |= SACL_SECURITY_INFORMATION;
+    }
+
+    DWORD sdSize = 0;
+    ::GetKernelObjectSecurity(fileGuard.get(), reqInfo, nullptr, 0, &sdSize);
+    if (sdSize == 0) {
+        ++ctx.stats.errorsEncountered;
+        return;
+    }
+
+    std::vector<std::uint8_t> sdBuf(sdSize);
+    if (!::GetKernelObjectSecurity(fileGuard.get(), reqInfo, sdBuf.data(), sdSize, &sdSize)) {
+        ++ctx.stats.errorsEncountered;
+        return;
+    }
+
+    auto rewritten = SecurityDescriptorRewriter::Rewrite(
+        sdBuf.data(), ctx.oldMachineSid, ctx.newMachineSid);
+    if (!rewritten.ok) {
+        ++ctx.stats.errorsEncountered;
+        return;
+    }
+    if (!rewritten.modified) {
         return;
     }
 
     if (!ctx.config.dryRun) {
-        PSID owner = nullptr;
-        PSID group = nullptr;
-        PACL dacl = nullptr;
-        PACL sacl = nullptr;
-        BOOL defaulted = FALSE;
-        BOOL present = FALSE;
-
-        PSECURITY_DESCRIPTOR newSd = rewritten.selfRelativeSd.data();
-        if ((rewritten.changedInfo & OWNER_SECURITY_INFORMATION) != 0) {
-            ::GetSecurityDescriptorOwner(newSd, &owner, &defaulted);
-        }
-        if ((rewritten.changedInfo & GROUP_SECURITY_INFORMATION) != 0) {
-            ::GetSecurityDescriptorGroup(newSd, &group, &defaulted);
-        }
-        if ((rewritten.changedInfo & DACL_SECURITY_INFORMATION) != 0) {
-            ::GetSecurityDescriptorDacl(newSd, &present, &dacl, &defaulted);
-        }
-        if ((rewritten.changedInfo & SACL_SECURITY_INFORMATION) != 0) {
-            ::GetSecurityDescriptorSacl(newSd, &present, &sacl, &defaulted);
-        }
-
-        // Preserve protected/unprotected DACL inheritance flags
-        SECURITY_INFORMATION applyInfo = rewritten.changedInfo;
-        SECURITY_DESCRIPTOR_CONTROL ctrl = 0;
-        DWORD rev = 0;
-        if (::GetSecurityDescriptorControl(newSd, &ctrl, &rev) &&
-            (applyInfo & DACL_SECURITY_INFORMATION) != 0) {
-            if ((ctrl & SE_DACL_PROTECTED) != 0) {
-                applyInfo |= PROTECTED_DACL_SECURITY_INFORMATION;
-            } else {
-                applyInfo |= UNPROTECTED_DACL_SECURITY_INFORMATION;
-            }
-        }
-
-        status = ::SetNamedSecurityInfoW(
-            const_cast<LPWSTR>(fullPath.c_str()),
-            SE_FILE_OBJECT,
-            applyInfo,
-            owner,
-            group,
-            dacl,
-            sacl);
-        if (status != ERROR_SUCCESS) {
+        // SetKernelObjectSecurity writes directly to this object's security descriptor
+        // WITHOUT re-propagating inherited ACEs down the subtree (O(1) per object, no quadratic walk).
+        if (!::SetKernelObjectSecurity(fileGuard.get(), rewritten.changedInfo, rewritten.selfRelativeSd.data())) {
             ++ctx.stats.errorsEncountered;
             return;
         }
@@ -203,7 +200,8 @@ ExitCode NtfsAclMutator::Execute(MutationContext& ctx) {
     }
 
     ctx.logger.Info(L"NTFS phase complete. Objects scanned: " + std::to_wstring(ctx.stats.ntfsObjectsScanned) +
-                    L", ACLs updated: " + std::to_wstring(ctx.stats.ntfsAclsUpdated));
+                    L", ACLs updated: " + std::to_wstring(ctx.stats.ntfsAclsUpdated) +
+                    L", errors: " + std::to_wstring(ctx.stats.errorsEncountered));
     return ExitCode::Ok;
 }
 

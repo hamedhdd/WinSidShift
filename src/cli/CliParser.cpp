@@ -359,7 +359,7 @@ std::optional<std::wstring> CliParser::LookupNameInMapFile(
 
 std::wstring CliParser::GetHelpText() {
     return
-        L"WinSidShift 0.1.0 (x64) - Windows Machine SID & Identity Changer\n"
+        L"WinSidShift 0.2.0 (x64) - Windows Machine SID & Identity Changer\n"
         L"Usage: sidshift64 [options]\n\n"
         L"Main options:\n"
         L"  /COMPNAME=<name>      New computer name ('?' = random hex, '*' = MAC hex)\n"

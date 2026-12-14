@@ -49,14 +49,21 @@ public:
 struct OperationState {
     std::wstring oldSid;
     std::wstring newSid;
-    std::wstring status; // "InProgress", "Completed", "Reverted", "Failed"
+    std::wstring status; // "InProgress", "Completed", "CompletedWithErrors", "Reverted", "Failed"
     std::wstring oldComputerName;
     std::wstring newComputerName;
     std::wstring startedUtc;
     std::wstring completedUtc;
     std::wstring savedLegalNoticeCaption;
     std::wstring savedLegalNoticeText;
-    std::wstring pendingArgs; // Serialized switches for service worker handoff
+
+    // Saved original machine identifiers for /REVERT restoration
+    std::wstring savedMachineGuid;
+    std::wstring savedMachineId;
+
+    // Structured handoff config (stored as individual typed registry values — no whitespace splitting)
+    bool hasPendingConfig = false;
+    Config pendingConfig;
 };
 
 // DIP: Persistent state store (HKLM\Software\WinSidShift).
@@ -86,6 +93,8 @@ struct MutationContext {
     Sid newMachineSid;
     ILogger& logger;
     MutationStats stats;
+    std::optional<std::wstring> restoreMachineGuid;
+    std::optional<std::wstring> restoreMachineId;
 };
 
 // OCP & SRP: Each mutation stage implements ISystemMutator.

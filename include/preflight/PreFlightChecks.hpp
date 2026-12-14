@@ -61,6 +61,7 @@ class PreFlightRunner {
 public:
     PreFlightRunner();
     void RegisterCheck(std::unique_ptr<IPreFlightCheck> check);
+    void Clear() { checks_.clear(); }
 
     // Returns ExitCode::Ok if all checks pass (or only warnings in /DRYRUN or /FF).
     ExitCode RunAll(const Config& config, ILogger& logger) const;
