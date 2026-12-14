@@ -1,0 +1,99 @@
+# WinSidShift
+
+A standalone native C++20 (Win32) Windows Machine SID and post-clone identity changer inspired by Stratesave SIDCHG. Designed with strict SOLID architecture, zero external runtime dependencies (static CRT `/MT` for WinPE/WinRE and `LocalSystem` service execution), SIDCHG-compatible CLI switches and exit codes, `/DRYRUN` simulation mode, and `/REVERT` + `/REPEAT` recovery state.
+
+> **WARNING**: Changing a Windows machine SID modifies `SAM`, `SECURITY`, `SYSTEM`, `SOFTWARE`, user hives, and NTFS security descriptors across local volumes. **Always take a verified full-disk backup and test in an isolated, network-disconnected VM first.**
+
+---
+
+## Features (Phase 1 — Core SID Engine)
+
+- **Pre-Flight Safety Checks** (modular `IPreFlightCheck` pipeline):
+  - Native x64 architecture check (blocks WOW64)
+  - Administrator elevation & privilege activation (`SeBackupPrivilege`, `SeRestorePrivilege`, `SeSecurityPrivilege`, `SeTakeOwnershipPrivilege`, `SeShutdownPrivilege`)
+  - Domain Controller detection (refuses to run on Primary/Backup DCs)
+  - WMI BitLocker volume check (`Win32_EncryptableVolume` — refuses live mutation if encrypted)
+  - Pending reboot detection (CBS `RebootPending`, Windows Update `RebootRequired`)
+  - UCPD driver detection (stops driver and signals reboot required)
+  - Multi-user session check (`WTSEnumerateSessionsW`)
+  - Read-only Windows Defender real-time protection check (never disables AV)
+- **CSPRNG Machine SID Generation & Validation**:
+  - Generates 96-bit machine domain SIDs (`S-1-5-21-a-b-c`) via Windows CNG (`BCryptGenRandom`)
+  - Supports explicit `/SID=S-1-5-21-a-b-c`
+- **Core Mutation Pipeline** (modular `ISystemMutator` pipeline):
+  - **Registry & SAM/SECURITY**: Walks `SAM`, `SECURITY`, `SYSTEM`, `SOFTWARE`, `HKU\.DEFAULT`, and loaded user hives; rewrites key Security Descriptors (Owner/Group/DACL/SACL), binary SID occurrences, string SID occurrences (`REG_SZ`, `REG_EXPAND_SZ`, `REG_MULTI_SZ`), and SID-named subkeys (e.g., `ProfileList\<SID>`).
+  - **NTFS Permissions**: Iterative DFS over local fixed ACL-capable drives (filtered by `/D=`), skipping reparse points/junctions, rewriting Owner/Group/DACL/SACL while preserving RIDs and inheritance flags.
+  - **Computer Name & Description**: Updates DNS hostname, NetBIOS name, `Tcpip\Parameters`, and `LanmanServer` comment (`/COMPNAME=`, `/COMPDESCR=`, `/CNMF=`, with `?` random hex and `*` MAC address expansion).
+  - **Machine Identifiers**: Resets `MachineGuid` (`/NMG`), SQM `MachineId` (`/NMID`), WSUS `SusClientId` (`/NW`), DHCPv6 `Dhcpv6DUID` (`/NDUID`), MSDTC CID (`/NCID`), IdentityCRL Device ID (`/NDI`), and optional Global Device ID (`/GDID` / `/NGDID`).
+- **Temporary `LocalSystem` Service & Logon Banner**:
+  - Installs a quoted temporary service (`WinSidShiftSvc`), activates the logon-screen warning banner (`LegalNoticeCaption` / `LegalNoticeText`), logs off interactive sessions, runs mutations as `NT AUTHORITY\SYSTEM`, restores the banner, removes the service, and triggers `/R` (reboot) or `/S` (shutdown).
+- **Recovery & Audit**:
+  - Persists state under `HKLM\SOFTWARE\WinSidShift` enabling `/REVERT`, `/REPEAT`, `/CLEARMSG`, `/RMT`, and `/RMTNOW`.
+  - `/DRYRUN` executes a complete read-only audit and prints exact counts without modifying system state.
+
+---
+
+## Prerequisites & Build
+
+- **OS**: Windows 10 / 11 (x64)
+- **Toolchain**: Visual Studio 2022 (MSVC v143, C++20) + CMake + Ninja (bundled with VS 2022)
+
+Build Release binary and run unit + isolated integration tests:
+
+```powershell
+.\build.ps1 -Config Release -RunTests
+```
+
+Output binary: `build\Release\sidshift64.exe` (~415 KB, zero external DLL dependencies).
+
+---
+
+## Command-Line Reference
+
+```text
+sidshift64 [options]
+```
+
+| Option | Description |
+|---|---|
+| `/COMPNAME=<name>` | New computer name (`?` = random hex char, `*` = primary MAC hex) |
+| `/COMPDESCR=<text>` | New computer description |
+| `/CNMF=<file>` | Map file (`map=compname` per line) for `/COMPNAME` |
+| `/SID=<S-1-5-21-a-b-c>` | Explicit new machine SID instead of random |
+| `/D=<letters>` | Drives to process (e.g. `/D=CDE`; default: all local fixed drives) |
+| `/F` | Skip confirmation prompt |
+| `/R` | Reboot after completion |
+| `/S` | Shut down after completion (default) |
+| `/NS` | Do not change SID; only set computer name/description |
+| `/DRYRUN` | Simulate and count all changes without modifying the system |
+| `/LOG=<path>` | Write timestamped operation log to file |
+| `/NMG` / `/NMID` / `/NW` / `/NDUID` / `/NCID` / `/NDI` | Skip resetting MachineGuid, SQM MachineId, WSUS ID, DHCPv6 DUID, MSDTC CID, or Device ID |
+| `/GDID` / `/NGDID` | Force or skip Global Device ID reset |
+| `/REVERT` | Revert to the previous SID using saved `HKLM\SOFTWARE\WinSidShift` state |
+| `/REPEAT` | Re-run the previous SID change with the saved old/new SIDs |
+| `/CLEARMSG` | Clear/restore the logon-screen warning banner |
+| `/RMT` / `/RMTNOW` | Remove `HKLM\SOFTWARE\WinSidShift` traces after completion or immediately |
+| `/FF` | Bypass non-BitLocker safety checks (not recommended) |
+
+### Exit Codes
+
+| Code | Meaning | Code | Meaning |
+|---:|---|---:|---|
+| `0` | OK | `12` | Wrong architecture (WOW64) |
+| `1` | General error | `13` | Unsupported Windows / Domain Controller |
+| `2` | Invalid arguments | `14` | Another WinSidShift service is running |
+| `3` | Nothing to do | `15` | BitLocker is enabled |
+| `5` | System error | `16` | Real-time antivirus is enabled |
+| `6` | Invalid SID | `17` | Service not started |
+| `8` | Invalid computer name | `19` | Another user is logged on |
+| `9` | No previous change (`/REVERT`/`/REPEAT`) | `20` | Reboot needed (UCPD driver) |
+| `10` | Interrupted / cancelled | `21` | Reboot needed (pending update) |
+| `11` | Not running as administrator / missing privilege | | |
+
+---
+
+## Roadmap (Phase 2)
+
+- Post-logon first-run helper for DPAPI master keys, Credential Manager vault, EFS, and Chromium Secure Preferences
+- Offline WinPE / WinRE `/OS=D:\Windows` hive mounting (`RegLoadKeyW`)
+- SQL Server `master` DB SID update, Search index reset, OneDrive & Modern App reset switches
