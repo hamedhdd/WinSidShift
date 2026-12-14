@@ -184,7 +184,16 @@ CliParseResult CliParser::Parse(const std::vector<std::wstring>& args) {
         } else if (key == L"/D" && eqPos != std::wstring::npos) {
             cfg.drivesFilter = ToUpper(val);
         } else if (key == L"/LOG" && eqPos != std::wstring::npos) {
-            cfg.logFilePath = val;
+            if (val.empty()) {
+                result.exitCode = ExitCode::InvalidArguments;
+                result.errorMessage = L"/LOG= requires a non-empty file path.";
+                return result;
+            }
+            // Resolve relative paths against the caller's working directory so a service
+            // handoff never accidentally writes into System32.
+            wchar_t fullBuf[MAX_PATH * 2]{};
+            const DWORD fullLen = ::GetFullPathNameW(val.c_str(), static_cast<DWORD>(std::size(fullBuf)), fullBuf, nullptr);
+            cfg.logFilePath = (fullLen > 0 && fullLen < std::size(fullBuf)) ? std::wstring(fullBuf, fullLen) : val;
         } else {
             result.exitCode = ExitCode::InvalidArguments;
             result.errorMessage = L"Unknown or malformed option: " + rawArg;
@@ -359,7 +368,7 @@ std::optional<std::wstring> CliParser::LookupNameInMapFile(
 
 std::wstring CliParser::GetHelpText() {
     return
-        L"WinSidShift 0.2.0 (x64) - Windows Machine SID & Identity Changer\n"
+        L"WinSidShift 0.3.0 (x64) - Windows Machine SID & Identity Changer\n"
         L"Usage: sidshift64 [options]\n\n"
         L"Main options:\n"
         L"  /COMPNAME=<name>      New computer name ('?' = random hex, '*' = MAC hex)\n"

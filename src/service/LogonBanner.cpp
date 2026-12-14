@@ -8,9 +8,6 @@ namespace winsidshift {
 
 namespace {
 
-constexpr const wchar_t* kPoliciesSystemPath =
-    L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
-
 std::wstring ReadPolicySz(HKEY key, const wchar_t* valueName) {
     DWORD type = 0;
     DWORD size = 0;
@@ -34,17 +31,12 @@ bool WritePolicySz(HKEY key, const wchar_t* valueName, const std::wstring& val) 
 
 } // namespace
 
+LogonBanner::LogonBanner(HKEY rootKey, std::wstring policySubKey)
+    : rootKey_(rootKey), policySubKey_(std::move(policySubKey)) {}
+
 bool LogonBanner::Activate(OperationState& state, ILogger& logger) {
-    return ActivateAt(HKEY_LOCAL_MACHINE, kPoliciesSystemPath, state, logger);
-}
-
-bool LogonBanner::Restore(const std::optional<OperationState>& state, ILogger& logger) {
-    return RestoreAt(HKEY_LOCAL_MACHINE, kPoliciesSystemPath, state, logger);
-}
-
-bool LogonBanner::ActivateAt(HKEY root, const wchar_t* subKeyPath, OperationState& state, ILogger& logger) {
     HKEY rawKey = nullptr;
-    if (::RegCreateKeyExW(root, subKeyPath, 0, nullptr, REG_OPTION_NON_VOLATILE,
+    if (::RegCreateKeyExW(rootKey_, policySubKey_.c_str(), 0, nullptr, REG_OPTION_NON_VOLATILE,
                           KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, nullptr, &rawKey, nullptr) != ERROR_SUCCESS) {
         logger.Warn(L"Could not open Policies\\System key to set logon banner.");
         return false;
@@ -71,9 +63,9 @@ bool LogonBanner::ActivateAt(HKEY root, const wchar_t* subKeyPath, OperationStat
     return false;
 }
 
-bool LogonBanner::RestoreAt(HKEY root, const wchar_t* subKeyPath, const std::optional<OperationState>& state, ILogger& logger) {
+bool LogonBanner::Restore(const std::optional<OperationState>& state, ILogger& logger) {
     HKEY rawKey = nullptr;
-    if (::RegOpenKeyExW(root, subKeyPath, 0,
+    if (::RegOpenKeyExW(rootKey_, policySubKey_.c_str(), 0,
                         KEY_WRITE | KEY_WOW64_64KEY, &rawKey) != ERROR_SUCCESS) {
         logger.Warn(L"Could not open Policies\\System key to clear logon banner.");
         return false;

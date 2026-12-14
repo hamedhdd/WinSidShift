@@ -13,8 +13,8 @@ WinSidShift/
 │   ├── core/
 │   │   ├── Config.hpp                          # Parsed CLI configuration & action modes
 │   │   ├── ExitCode.hpp                        # SIDCHG-compatible exit codes (0..21)
-│   │   ├── Interfaces.hpp                      # SOLID interfaces (ILogger, IPreFlightCheck, ISystemMutator, IStateStore, IServiceHost)
-│   │   ├── Logger.hpp                          # Thread-safe console + file logger
+│   │   ├── Interfaces.hpp                      # SOLID interfaces (ILogger, IPreFlightCheck, ISystemMutator, IStateStore, ILogonBanner, IServiceHost)
+│   │   ├── Logger.hpp                          # Thread-safe console + file logger & LogPathSecurity (CWE-59 defense)
 │   │   ├── Sid.hpp                             # Immutable SID value object, CSPRNG generation, binary/string replacement
 │   │   └── WinHandle.hpp                       # RAII smart handles (HANDLE, HKEY, SC_HANDLE, LSA_HANDLE, LocalFree)
 │   ├── cli/

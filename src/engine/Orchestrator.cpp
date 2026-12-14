@@ -6,7 +6,6 @@
 #include "engine/NtfsAclMutator.hpp"
 #include "engine/RegistrySidMutator.hpp"
 #include "engine/StateStore.hpp"
-#include "service/LogonBanner.hpp"
 
 #include <windows.h>
 #include <iostream>
@@ -42,8 +41,9 @@ Orchestrator::Orchestrator(
     ILogger& logger,
     IStateStore& stateStore,
     IServiceHost& serviceHost,
+    ILogonBanner& logonBanner,
     bool registerDefaults)
-    : logger_(logger), stateStore_(stateStore), serviceHost_(serviceHost) {
+    : logger_(logger), stateStore_(stateStore), serviceHost_(serviceHost), logonBanner_(logonBanner) {
     if (registerDefaults) {
         RegisterMutator(std::make_unique<RegistrySidMutator>());
         RegisterMutator(std::make_unique<NtfsAclMutator>());
@@ -122,7 +122,7 @@ ExitCode Orchestrator::Run(const Config& config, const std::wstring& executableP
     // Immediate maintenance modes
     if (config.mode == ActionMode::ClearMessage) {
         const auto saved = stateStore_.Load();
-        return LogonBanner::Restore(saved, logger_) ? ExitCode::Ok : ExitCode::SystemError;
+        return logonBanner_.Restore(saved, logger_) ? ExitCode::Ok : ExitCode::SystemError;
     }
 
     if (config.mode == ActionMode::RemoveTracesNow) {
@@ -141,7 +141,6 @@ ExitCode Orchestrator::Run(const Config& config, const std::wstring& executableP
         return preRc;
     }
 
-    // Determine Old and New Machine SIDs + effective Config
     Sid oldSid;
     Sid newSid;
     Config effectiveConfig = config;
@@ -217,9 +216,9 @@ ExitCode Orchestrator::Run(const Config& config, const std::wstring& executableP
     if (effectiveConfig.dryRun) {
         logger_.Info(L"Running in /DRYRUN simulation mode (no system state will be modified).");
         if (!serviceHost_.IsRunningAsSystem()) {
-            logger_.Warn(L"Note: /DRYRUN is running as Administrator, not NT AUTHORITY\\SYSTEM. "
-                         L"HKLM\\SAM, HKLM\\SECURITY, and offline user hives (NTUSER.DAT) require SYSTEM "
-                         L"access and are not included in Administrator dry-run counts.");
+            logger_.Warn(L"Note: /DRYRUN is running in-process (not as NT AUTHORITY\\SYSTEM). "
+                         L"Unloaded offline user hives (NTUSER.DAT/UsrClass.dat) are listed rather than mounted, "
+                         L"and any hives/files restricted to SYSTEM will be reported as unreadable.");
         }
         MutationStats stats{};
         return ExecuteMutationPipeline(effectiveConfig, oldSid, newSid, restoreGuid, restoreId, stats);
@@ -262,21 +261,19 @@ ExitCode Orchestrator::Run(const Config& config, const std::wstring& executableP
     state.hasPendingConfig = true;
     state.pendingConfig = effectiveConfig;
 
-    LogonBanner::Activate(state, logger_);
+    logonBanner_.Activate(state, logger_);
     if (!stateStore_.Save(state)) {
         logger_.Error(L"Failed to save operation state to HKLM\\Software\\WinSidShift.");
-        LogonBanner::Restore(state, logger_);
+        logonBanner_.Restore(state, logger_);
         return ExitCode::SystemError;
     }
 
-    // Hand off execution to temporary LocalSystem service (needed for SAM/SECURITY and offline user hives)
     return serviceHost_.InstallAndLaunchWorker(executablePath, L"/SERVICE", logger_);
 }
 
 ExitCode Orchestrator::RunServiceWorker() {
     logger_.Info(L"WinSidShift service worker started as LocalSystem.");
 
-    // Enable required privileges in the service token
     PrivilegeCheck::EnablePrivilege(SE_BACKUP_NAME);
     PrivilegeCheck::EnablePrivilege(SE_RESTORE_NAME);
     PrivilegeCheck::EnablePrivilege(SE_SECURITY_NAME);
@@ -286,7 +283,7 @@ ExitCode Orchestrator::RunServiceWorker() {
     auto stateOpt = stateStore_.Load();
     if (!stateOpt.has_value() || !stateOpt->hasPendingConfig) {
         logger_.Error(L"Service worker could not load structured pending configuration from state store.");
-        LogonBanner::Restore(stateOpt, logger_);
+        logonBanner_.Restore(stateOpt, logger_);
         serviceHost_.UninstallService(logger_);
         return ExitCode::NoPreviousChange;
     }
@@ -301,7 +298,7 @@ ExitCode Orchestrator::RunServiceWorker() {
         state.status = L"Failed";
         state.hasPendingConfig = false;
         stateStore_.Save(state);
-        LogonBanner::Restore(state, logger_);
+        logonBanner_.Restore(state, logger_);
         serviceHost_.UninstallService(logger_);
         return ExitCode::InvalidSid;
     }
@@ -316,10 +313,8 @@ ExitCode Orchestrator::RunServiceWorker() {
         if (!state.savedMachineId.empty())   restoreId = state.savedMachineId;
     }
 
-    // Log off interactive sessions so user hives (NTUSER.DAT / UsrClass.dat) are flushed and idle
     serviceHost_.LogoffInteractiveUsers(logger_);
 
-    // Execute all registered mutators
     MutationStats stats{};
     const ExitCode rc = ExecuteMutationPipeline(config, runOldSid, runNewSid, restoreGuid, restoreId, stats);
 
@@ -334,18 +329,14 @@ ExitCode Orchestrator::RunServiceWorker() {
     }
     stateStore_.Save(state);
 
-    // Restore logon banner
-    LogonBanner::Restore(state, logger_);
+    logonBanner_.Restore(state, logger_);
 
-    // Optionally remove traces only if /RMT was requested AND completed cleanly with zero errors
     if (rc == ExitCode::Ok && stats.errorsEncountered == 0 && config.removeTracesAfter) {
         stateStore_.Clear();
     }
 
-    // Remove temporary service
     serviceHost_.UninstallService(logger_);
 
-    // Reboot or shut down
     if (rc == ExitCode::Ok) {
         serviceHost_.TriggerPowerAction(config.finishAction, logger_);
     }

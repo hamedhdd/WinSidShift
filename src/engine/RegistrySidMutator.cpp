@@ -35,7 +35,7 @@ bool StartsWithIgnoreCase(const std::wstring& str, const std::wstring& prefix) {
     return true;
 }
 
-// RAII guard ensuring RegUnLoadKeyW is always called even on early return or exception.
+// RAII guard ensuring RegUnLoadKeyW is always called and its return code can be checked/logged.
 class ScopedMountedHive {
 public:
     ScopedMountedHive(HKEY root, std::wstring mountName)
@@ -47,9 +47,21 @@ public:
         return mounted_;
     }
 
+    LONG Unload() {
+        if (!mounted_) {
+            return ERROR_SUCCESS;
+        }
+        const LONG st = ::RegUnLoadKeyW(root_, mountName_.c_str());
+        if (st == ERROR_SUCCESS) {
+            mounted_ = false;
+        }
+        return st;
+    }
+
     ~ScopedMountedHive() {
         if (mounted_) {
             ::RegUnLoadKeyW(root_, mountName_.c_str());
+            mounted_ = false;
         }
     }
 
@@ -76,8 +88,9 @@ bool IsRegistrySymbolicLink(HKEY parent, const std::wstring& childName) {
     return (st == ERROR_SUCCESS || st == ERROR_MORE_DATA) && type == REG_LINK;
 }
 
-// Opens a subkey, falling back to REG_OPTION_BACKUP_RESTORE (for TrustedInstaller-owned keys)
-// when normal RegOpenKeyExW returns ERROR_ACCESS_DENIED.
+// Opens an existing subkey using RegOpenKeyExW ONLY (never RegCreateKeyExW, so dry-run is
+// strictly read-only and missing keys are never created). Falls back to REG_OPTION_BACKUP_RESTORE
+// for TrustedInstaller / SYSTEM-protected keys when SeBackupPrivilege/SeRestorePrivilege is held.
 HKEY OpenSubKeyWithBackupFallback(HKEY parent, const std::wstring& childName, bool dryRun, bool& hasSaclAccessOut) {
     hasSaclAccessOut = false;
     HKEY raw = nullptr;
@@ -92,9 +105,14 @@ HKEY OpenSubKeyWithBackupFallback(HKEY parent, const std::wstring& childName, bo
                             KEY_READ | READ_CONTROL | KEY_WOW64_64KEY, &raw) == ERROR_SUCCESS) {
             return raw;
         }
-        // Fallback using REG_OPTION_BACKUP_RESTORE (requires SeBackupPrivilege)
-        if (::RegCreateKeyExW(parent, childName.c_str(), 0, nullptr, REG_OPTION_BACKUP_RESTORE,
-                              KEY_READ | READ_CONTROL | KEY_WOW64_64KEY, nullptr, &raw, nullptr) == ERROR_SUCCESS) {
+        // Strictly read-only backup-semantics open (RegOpenKeyExW never creates keys)
+        if (::RegOpenKeyExW(parent, childName.c_str(), REG_OPTION_BACKUP_RESTORE,
+                            KEY_READ | READ_CONTROL | ACCESS_SYSTEM_SECURITY | KEY_WOW64_64KEY, &raw) == ERROR_SUCCESS) {
+            hasSaclAccessOut = true;
+            return raw;
+        }
+        if (::RegOpenKeyExW(parent, childName.c_str(), REG_OPTION_BACKUP_RESTORE,
+                            KEY_READ | READ_CONTROL | KEY_WOW64_64KEY, &raw) == ERROR_SUCCESS) {
             return raw;
         }
         return nullptr;
@@ -112,14 +130,12 @@ HKEY OpenSubKeyWithBackupFallback(HKEY parent, const std::wstring& childName, bo
     if (::RegOpenKeyExW(parent, childName.c_str(), 0, fullNoSacl, &raw) == ERROR_SUCCESS) {
         return raw;
     }
-    // TrustedInstaller / protected key fallback via REG_OPTION_BACKUP_RESTORE
-    if (::RegCreateKeyExW(parent, childName.c_str(), 0, nullptr, REG_OPTION_BACKUP_RESTORE,
-                          fullWithSacl, nullptr, &raw, nullptr) == ERROR_SUCCESS) {
+    // TrustedInstaller / protected key fallback via RegOpenKeyExW + REG_OPTION_BACKUP_RESTORE
+    if (::RegOpenKeyExW(parent, childName.c_str(), REG_OPTION_BACKUP_RESTORE, fullWithSacl, &raw) == ERROR_SUCCESS) {
         hasSaclAccessOut = true;
         return raw;
     }
-    if (::RegCreateKeyExW(parent, childName.c_str(), 0, nullptr, REG_OPTION_BACKUP_RESTORE,
-                          fullNoSacl, nullptr, &raw, nullptr) == ERROR_SUCCESS) {
+    if (::RegOpenKeyExW(parent, childName.c_str(), REG_OPTION_BACKUP_RESTORE, fullNoSacl, &raw) == ERROR_SUCCESS) {
         return raw;
     }
     if (::RegOpenKeyExW(parent, childName.c_str(), 0,
@@ -133,7 +149,7 @@ HKEY OpenSubKeyWithBackupFallback(HKEY parent, const std::wstring& childName, bo
     return nullptr;
 }
 
-void RewriteKeySecurity(HKEY key, bool hasSaclAccess, MutationContext& ctx) {
+void RewriteKeySecurity(HKEY key, const std::wstring& displayPath, bool hasSaclAccess, MutationContext& ctx) {
     SECURITY_INFORMATION secInfo =
         OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
     if (hasSaclAccess) {
@@ -144,7 +160,6 @@ void RewriteKeySecurity(HKEY key, bool hasSaclAccess, MutationContext& ctx) {
     LONG st = ::RegGetKeySecurity(key, secInfo, nullptr, &sdSize);
     if (st != ERROR_INSUFFICIENT_BUFFER || sdSize == 0) {
         if (hasSaclAccess) {
-            // Retry without SACL if refused
             secInfo &= ~SACL_SECURITY_INFORMATION;
             sdSize = 0;
             st = ::RegGetKeySecurity(key, secInfo, nullptr, &sdSize);
@@ -169,6 +184,7 @@ void RewriteKeySecurity(HKEY key, bool hasSaclAccess, MutationContext& ctx) {
     if (!ctx.config.dryRun) {
         st = ::RegSetKeySecurity(key, rewritten.changedInfo, rewritten.selfRelativeSd.data());
         if (st != ERROR_SUCCESS) {
+            ctx.logger.Error(L"RegSetKeySecurity failed (error " + std::to_wstring(st) + L"): " + displayPath);
             ++ctx.stats.errorsEncountered;
             return;
         }
@@ -182,7 +198,7 @@ struct RegValueSnapshot {
     std::vector<std::uint8_t> data;
 };
 
-void RewriteKeyValues(HKEY key, MutationContext& ctx) {
+void RewriteKeyValues(HKEY key, const std::wstring& displayPath, MutationContext& ctx) {
     DWORD valueCount = 0;
     DWORD maxValueNameLen = 0;
     DWORD maxValueDataLen = 0;
@@ -194,7 +210,6 @@ void RewriteKeyValues(HKEY key, MutationContext& ctx) {
         return;
     }
 
-    // 1. Snapshot all values BEFORE modifying any of them (never mutate during RegEnumValueW!)
     std::vector<RegValueSnapshot> values;
     values.reserve(valueCount);
     std::vector<wchar_t> nameBuf(static_cast<std::size_t>(maxValueNameLen) + 2, L'\0');
@@ -221,15 +236,17 @@ void RewriteKeyValues(HKEY key, MutationContext& ctx) {
         values.push_back(std::move(snap));
     }
 
-    // 2. Process and update snapshotted values safely
     for (auto& snap : values) {
         if (snap.type == REG_BINARY || snap.type == REG_NONE) {
             const std::size_t hits = Sid::ReplaceBinaryOccurrences(
                 snap.data, ctx.oldMachineSid, ctx.newMachineSid, ctx.config.dryRun);
             if (hits > 0) {
                 if (!ctx.config.dryRun) {
-                    if (::RegSetValueExW(key, snap.name.c_str(), 0, snap.type,
-                                         snap.data.data(), static_cast<DWORD>(snap.data.size())) != ERROR_SUCCESS) {
+                    const LONG st = ::RegSetValueExW(key, snap.name.c_str(), 0, snap.type,
+                                                     snap.data.data(), static_cast<DWORD>(snap.data.size()));
+                    if (st != ERROR_SUCCESS) {
+                        ctx.logger.Error(L"RegSetValueExW failed (error " + std::to_wstring(st) + L"): " +
+                                         displayPath + L"\\" + snap.name);
                         ++ctx.stats.errorsEncountered;
                         continue;
                     }
@@ -250,8 +267,11 @@ void RewriteKeyValues(HKEY key, MutationContext& ctx) {
             if (hits > 0) {
                 if (!ctx.config.dryRun) {
                     const DWORD newBytes = static_cast<DWORD>((text.size() + 1) * sizeof(wchar_t));
-                    if (::RegSetValueExW(key, snap.name.c_str(), 0, snap.type,
-                                         reinterpret_cast<const BYTE*>(text.c_str()), newBytes) != ERROR_SUCCESS) {
+                    const LONG st = ::RegSetValueExW(key, snap.name.c_str(), 0, snap.type,
+                                                     reinterpret_cast<const BYTE*>(text.c_str()), newBytes);
+                    if (st != ERROR_SUCCESS) {
+                        ctx.logger.Error(L"RegSetValueExW failed (error " + std::to_wstring(st) + L"): " +
+                                         displayPath + L"\\" + snap.name);
                         ++ctx.stats.errorsEncountered;
                         continue;
                     }
@@ -289,8 +309,11 @@ void RewriteKeyValues(HKEY key, MutationContext& ctx) {
             if (totalHits > 0) {
                 if (!ctx.config.dryRun) {
                     const DWORD newBytes = static_cast<DWORD>(rebuilt.size() * sizeof(wchar_t));
-                    if (::RegSetValueExW(key, snap.name.c_str(), 0, snap.type,
-                                         reinterpret_cast<const BYTE*>(rebuilt.c_str()), newBytes) != ERROR_SUCCESS) {
+                    const LONG st = ::RegSetValueExW(key, snap.name.c_str(), 0, snap.type,
+                                                     reinterpret_cast<const BYTE*>(rebuilt.c_str()), newBytes);
+                    if (st != ERROR_SUCCESS) {
+                        ctx.logger.Error(L"RegSetValueExW(MULTI_SZ) failed (error " + std::to_wstring(st) + L"): " +
+                                         displayPath + L"\\" + snap.name);
                         ++ctx.stats.errorsEncountered;
                         continue;
                     }
@@ -306,7 +329,6 @@ struct UserProfileEntry {
     std::wstring profileDir;
 };
 
-// Collects local user profiles from ProfileList matching oldMachineSid BEFORE ProfileList is renamed.
 std::vector<UserProfileEntry> CollectMachineUserProfiles(const Sid& oldMachineSid) {
     std::vector<UserProfileEntry> profiles;
     HKEY rawList = nullptr;
@@ -380,11 +402,9 @@ void RegistrySidMutator::ProcessKeyHandle(
     HKEY key,
     const std::wstring& displayPath,
     MutationContext& ctx) {
-    // Never rewrite our own state store key so /REVERT and /REPEAT stay intact!
     if (StartsWithIgnoreCase(displayPath, L"HKLM\\SOFTWARE\\WinSidShift")) {
         return;
     }
-    // Skip known duplicate symbolic link roots (already walked via ControlSet00x and HKLM\SAM)
     if (EqualsIgnoreCase(displayPath, L"HKLM\\SYSTEM\\CurrentControlSet") ||
         EqualsIgnoreCase(displayPath, L"HKLM\\SECURITY\\SAM")) {
         return;
@@ -392,10 +412,8 @@ void RegistrySidMutator::ProcessKeyHandle(
 
     ++ctx.stats.registryKeysScanned;
 
-    // 1. Rewrite snapshotted values under this key
-    RewriteKeyValues(key, ctx);
+    RewriteKeyValues(key, displayPath, ctx);
 
-    // 2. Enumerate subkeys first (snapshot list before recursing/renaming)
     DWORD subKeyCount = 0;
     DWORD maxSubKeyLen = 0;
     if (::RegQueryInfoKeyW(key, nullptr, nullptr, nullptr, &subKeyCount, &maxSubKeyLen,
@@ -413,7 +431,6 @@ void RegistrySidMutator::ProcessKeyHandle(
         }
 
         for (const auto& childName : subKeys) {
-            // Skip registry symbolic links so we never double-walk linked subtrees
             if (IsRegistrySymbolicLink(key, childName)) {
                 continue;
             }
@@ -425,10 +442,13 @@ void RegistrySidMutator::ProcessKeyHandle(
 
             if (nameHits > 0) {
                 if (!ctx.config.dryRun) {
-                    if (::RegRenameKey(key, childName.c_str(), renamed.c_str()) == ERROR_SUCCESS) {
+                    const LONG renSt = ::RegRenameKey(key, childName.c_str(), renamed.c_str());
+                    if (renSt == ERROR_SUCCESS) {
                         effectiveName = renamed;
                         ++ctx.stats.registryKeysRenamed;
                     } else {
+                        ctx.logger.Error(L"RegRenameKey failed (error " + std::to_wstring(renSt) + L"): " +
+                                         displayPath + L"\\" + childName);
                         ++ctx.stats.errorsEncountered;
                     }
                 } else {
@@ -437,12 +457,14 @@ void RegistrySidMutator::ProcessKeyHandle(
             }
 
             bool hasSacl = false;
+            const std::wstring childPath = displayPath + L"\\" + effectiveName;
             HKEY rawChild = OpenSubKeyWithBackupFallback(key, effectiveName, ctx.config.dryRun, hasSacl);
             if (rawChild != nullptr) {
                 UniqueRegKey childGuard(rawChild);
-                ProcessKeyHandle(childGuard.get(), displayPath + L"\\" + effectiveName, ctx);
-                RewriteKeySecurity(childGuard.get(), hasSacl, ctx);
+                ProcessKeyHandle(childGuard.get(), childPath, ctx);
+                RewriteKeySecurity(childGuard.get(), childPath, hasSacl, ctx);
             } else if (!ctx.config.dryRun) {
+                ctx.logger.Error(L"Failed to open registry key: " + childPath);
                 ++ctx.stats.errorsEncountered;
             }
         }
@@ -469,15 +491,16 @@ void RegistrySidMutator::ProcessKeyTree(
                                 : (root == HKEY_USERS)         ? L"HKU"
                                 : (root == HKEY_CURRENT_USER)  ? L"HKCU"
                                                                : L"HKEY";
-    ProcessKeyHandle(guard.get(), rootName + L"\\" + subPath, ctx);
-    RewriteKeySecurity(guard.get(), hasSacl, ctx);
+    const std::wstring fullPath = rootName + L"\\" + subPath;
+    ProcessKeyHandle(guard.get(), fullPath, ctx);
+    RewriteKeySecurity(guard.get(), fullPath, hasSacl, ctx);
 }
 
 ExitCode RegistrySidMutator::Execute(MutationContext& ctx) {
     ctx.logger.Info(L"Starting Registry & SAM/SECURITY SID phase" +
                     std::wstring(ctx.config.dryRun ? L" [DRY-RUN]" : L"") + L"...");
 
-    // Collect local user profile paths BEFORE HKLM\SOFTWARE renames ProfileList\<oldSid> subkeys!
+    // Collect local user profile paths BEFORE HKLM\SOFTWARE renames ProfileList\<oldSid> subkeys
     const auto userProfiles = CollectMachineUserProfiles(ctx.oldMachineSid);
 
     struct HiveTarget {
@@ -498,7 +521,7 @@ ExitCode RegistrySidMutator::Execute(MutationContext& ctx) {
         ProcessKeyTree(t.root, t.subPath, ctx);
     }
 
-    // Collect currently loaded user hives under HKEY_USERS so we don't attempt RegLoadKeyW on them
+    // Enumerate currently loaded user hives under HKEY_USERS
     std::set<std::wstring> loadedHkuUpper;
     DWORD subCount = 0;
     DWORD maxLen = 0;
@@ -525,8 +548,9 @@ ExitCode RegistrySidMutator::Execute(MutationContext& ctx) {
         }
     }
 
-    // Mount and process offline local user hives (NTUSER.DAT & UsrClass.dat) after logoff
-    static constexpr const wchar_t* kTempMountName = L"WinSidShift_TempUserHive";
+    // Mount and process offline local user hives (NTUSER.DAT & UsrClass.dat) after logoff.
+    // Uses a unique temporary mount name per hive and explicitly checks/logs RegUnLoadKeyW errors.
+    std::size_t mountIndex = 0;
     for (const auto& prof : userProfiles) {
         std::wstring sidUpper = prof.sidString;
         std::transform(sidUpper.begin(), sidUpper.end(), sidUpper.begin(), [](wchar_t c) {
@@ -541,22 +565,31 @@ ExitCode RegistrySidMutator::Execute(MutationContext& ctx) {
                 return;
             }
             if (loadedHkuUpper.count(loadedKeyCheck) > 0) {
-                return; // Already processed while loaded under HKU
+                return;
             }
             if (ctx.config.dryRun) {
                 ctx.logger.Info(L"[DRY-RUN] Offline user hive queued for LocalSystem mount: " + hivePath);
                 return;
             }
 
-            ctx.logger.Info(L"Mounting offline user hive: " + hivePath);
-            ScopedMountedHive mounted(HKEY_USERS, kTempMountName);
+            const std::wstring mountName = L"WinSidShift_TempHive_" + std::to_wstring(mountIndex++);
+            ctx.logger.Info(L"Mounting offline user hive (" + mountName + L"): " + hivePath);
+            ScopedMountedHive mounted(HKEY_USERS, mountName);
             LONG err = ERROR_SUCCESS;
             if (!mounted.Mount(hivePath, err)) {
-                ctx.logger.Error(L"Failed to mount offline hive " + hivePath + L" (error " + std::to_wstring(err) + L")");
+                ctx.logger.Error(L"RegLoadKeyW failed for " + hivePath + L" (error " + std::to_wstring(err) + L")");
                 ++ctx.stats.errorsEncountered;
                 return;
             }
-            ProcessKeyTree(HKEY_USERS, kTempMountName, ctx);
+
+            ProcessKeyTree(HKEY_USERS, mountName, ctx);
+
+            const LONG unloadErr = mounted.Unload();
+            if (unloadErr != ERROR_SUCCESS) {
+                ctx.logger.Error(L"RegUnLoadKeyW failed for " + mountName + L" (" + hivePath +
+                                 L", error " + std::to_wstring(unloadErr) + L")");
+                ++ctx.stats.errorsEncountered;
+            }
         };
 
         processOfflineHive(ntuserPath, sidUpper);

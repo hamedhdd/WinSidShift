@@ -66,6 +66,21 @@ public:
     std::wstring launchedArgs;
 };
 
+class MockLogonBanner final : public winsidshift::ILogonBanner {
+public:
+    bool Activate(winsidshift::OperationState& /*state*/, winsidshift::ILogger& /*logger*/) override {
+        ++activateCalls;
+        return true;
+    }
+    bool Restore(const std::optional<winsidshift::OperationState>& /*state*/, winsidshift::ILogger& /*logger*/) override {
+        ++restoreCalls;
+        return true;
+    }
+
+    int activateCalls = 0;
+    int restoreCalls = 0;
+};
+
 class SpyMutator final : public winsidshift::ISystemMutator {
 public:
     explicit SpyMutator(std::uint64_t injectErrors = 0) : injectErrors_(injectErrors) {}
@@ -121,7 +136,6 @@ void TestSidCore() {
     EXPECT_TRUE(rand2.has_value() && rand2->IsMachineDomainSid());
     EXPECT_TRUE(*rand1 != *rand2);
 
-    // Binary replacement test (24-byte domain SID + 28-byte account SID)
     std::vector<std::uint8_t> blob = { 0xDE, 0xAD, 0xBE, 0xEF };
     blob.insert(blob.end(), s1->Bytes().begin(), s1->Bytes().end());
     blob.push_back(0xAA);
@@ -136,7 +150,6 @@ void TestSidCore() {
     EXPECT_TRUE(std::memcmp(blob.data() + 4, s2->Bytes().data(), s2->Bytes().size()) == 0);
     EXPECT_TRUE(std::memcmp(blob.data() + 4 + 24 + 1, replacedAcct->Bytes().data(), replacedAcct->Bytes().size()) == 0);
 
-    // String replacement boundary test
     std::wstring text = L"Profile=S-1-5-21-111111111-222222222-333333333-1001;Other=S-1-5-21-111111111-222222222-3333333339";
     const auto strHits = Sid::ReplaceStringOccurrences(text, *s1, *s2, false);
     EXPECT_TRUE(strHits == 1);
@@ -146,7 +159,7 @@ void TestSidCore() {
 void TestCliParser() {
     using namespace winsidshift;
 
-    auto r1 = CliParser::Parse({ L"/COMPNAME=PC-TEST-??", L"/COMPDESCR=Lab PC 01", L"/R", L"/F", L"/D=CD", L"/NMG", L"/DRYRUN" });
+    auto r1 = CliParser::Parse({ L"/COMPNAME=PC-TEST-??", L"/COMPDESCR=Lab PC 01", L"/LOG=relative.log", L"/R", L"/F", L"/D=CD", L"/NMG", L"/DRYRUN" });
     EXPECT_TRUE(r1.exitCode == ExitCode::Ok);
     EXPECT_TRUE(r1.config.dryRun);
     EXPECT_TRUE(r1.config.forceNoPrompt);
@@ -154,12 +167,15 @@ void TestCliParser() {
     EXPECT_TRUE(r1.config.drivesFilter == L"CD");
     EXPECT_TRUE(r1.config.computerDescr.has_value() && *r1.config.computerDescr == L"Lab PC 01");
     EXPECT_TRUE(r1.config.computerName.has_value() && r1.config.computerName->size() == 10);
+    // Relative /LOG= must be canonicalized to an absolute path
+    EXPECT_TRUE(LogPathSecurity::IsAbsoluteLocalPath(r1.config.logFilePath));
 
     EXPECT_TRUE(CliParser::ExpandComputerNameTemplate(L"PC-*", L"AABBCCDDEEFF") == L"PC-AABBCCDDEEFF");
 
     EXPECT_TRUE(CliParser::Parse({ L"/REVERT", L"/REPEAT" }).exitCode == ExitCode::InvalidArguments);
     EXPECT_TRUE(CliParser::Parse({ L"/R", L"/S" }).exitCode == ExitCode::InvalidArguments);
     EXPECT_TRUE(CliParser::Parse({ L"/SID=S-1-5-18" }).exitCode == ExitCode::InvalidSid);
+    EXPECT_TRUE(CliParser::Parse({ L"/LOG=" }).exitCode == ExitCode::InvalidArguments);
 
     std::wstring err, warn;
     EXPECT_TRUE(!CliParser::ValidateComputerName(L"123456789012345", err, warn));
@@ -176,7 +192,6 @@ void TestSecurityDescriptorAndObjectAceRewriter() {
     auto newSid = Sid::FromString(L"S-1-5-21-900000009-800000008-700000007");
     EXPECT_TRUE(oldSid.has_value() && newSid.has_value());
 
-    // Includes standard ACEs AND an Object ACE (OA) with ObjectType GUID
     const std::wstring sddl =
         L"O:S-1-5-21-100000001-200000002-300000003-500"
         L"G:S-1-5-21-100000001-200000002-300000003-513"
@@ -271,10 +286,27 @@ void TestIsolatedRegistryMutator() {
     ::RegDeleteTreeW(HKEY_CURRENT_USER, testRoot.c_str());
 }
 
-void TestIsolatedNtfsMutator() {
+void TestNtfsHelpersAndIsolatedTree() {
     using namespace winsidshift;
     namespace fs = std::filesystem;
 
+    // 1. Reparse-point tag filtering: skip junctions/symlinks, descend into OneDrive/cloud/dedup
+    EXPECT_TRUE(NtfsAclMutator::ShouldSkipReparseDirectory(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_MOUNT_POINT));
+    EXPECT_TRUE(NtfsAclMutator::ShouldSkipReparseDirectory(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_SYMLINK));
+    EXPECT_TRUE(!NtfsAclMutator::ShouldSkipReparseDirectory(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_CLOUD));
+    EXPECT_TRUE(!NtfsAclMutator::ShouldSkipReparseDirectory(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_CLOUD_1));
+    EXPECT_TRUE(!NtfsAclMutator::ShouldSkipReparseDirectory(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT, IO_REPARSE_TAG_DEDUP));
+    EXPECT_TRUE(!NtfsAclMutator::ShouldSkipReparseDirectory(FILE_ATTRIBUTE_DIRECTORY, 0));
+
+    // 2. Known kernel-locked root system files
+    EXPECT_TRUE(NtfsAclMutator::IsKnownLockedSystemFile(L"C:\\pagefile.sys"));
+    EXPECT_TRUE(NtfsAclMutator::IsKnownLockedSystemFile(L"\\\\?\\C:\\HIBERFIL.SYS"));
+    EXPECT_TRUE(NtfsAclMutator::IsKnownLockedSystemFile(L"\\\\?\\D:\\swapfile.sys"));
+    EXPECT_TRUE(NtfsAclMutator::IsKnownLockedSystemFile(L"C:\\DumpStack.log.tmp"));
+    EXPECT_TRUE(!NtfsAclMutator::IsKnownLockedSystemFile(L"C:\\Users\\Alice\\pagefile.sys"));
+    EXPECT_TRUE(!NtfsAclMutator::IsKnownLockedSystemFile(L"C:\\normal.txt"));
+
+    // 3. Isolated NTFS ACL rewrite
     const fs::path tempDir = fs::temp_directory_path() / L"WinSidShift_NtfsTest_Temp";
     std::error_code ec;
     fs::remove_all(tempDir, ec);
@@ -291,7 +323,6 @@ void TestIsolatedNtfsMutator() {
     auto oldUserSid = Sid::FromString(L"S-1-5-21-101010101-202020202-303030303-1001");
     EXPECT_TRUE(oldSid.has_value() && newSid.has_value() && oldUserSid.has_value());
 
-    // Add an explicit ACE for oldUserSid to testFile's DACL
     PSECURITY_DESCRIPTOR origSd = nullptr;
     PACL origDacl = nullptr;
     EXPECT_TRUE(::GetNamedSecurityInfoW(testFile.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
@@ -314,7 +345,6 @@ void TestIsolatedNtfsMutator() {
 
     ConsoleFileLogger logger(L"", false);
 
-    // 1. Dry-run scan
     Config dryCfg;
     dryCfg.dryRun = true;
     MutationContext dryCtx{ dryCfg, *oldSid, *newSid, logger, {}, std::nullopt, std::nullopt };
@@ -323,7 +353,6 @@ void TestIsolatedNtfsMutator() {
     EXPECT_TRUE(dryCtx.stats.ntfsAclsUpdated == 1);
     EXPECT_TRUE(dryCtx.stats.errorsEncountered == 0);
 
-    // 2. Live rewrite using non-propagating SetKernelObjectSecurity
     Config liveCfg;
     liveCfg.dryRun = false;
     MutationContext liveCtx{ liveCfg, *oldSid, *newSid, logger, {}, std::nullopt, std::nullopt };
@@ -332,7 +361,6 @@ void TestIsolatedNtfsMutator() {
     EXPECT_TRUE(liveCtx.stats.ntfsAclsUpdated == 1);
     EXPECT_TRUE(liveCtx.stats.errorsEncountered == 0);
 
-    // Verify newSid-1001 is now in testFile's DACL and oldSid is gone
     PSECURITY_DESCRIPTOR afterSd = nullptr;
     EXPECT_TRUE(::GetNamedSecurityInfoW(testFile.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION,
                                         nullptr, nullptr, nullptr, nullptr, &afterSd) == ERROR_SUCCESS);
@@ -357,8 +385,8 @@ void TestStateStoreAndOrchestratorHandoff() {
     RegistryStateStore store(HKEY_CURRENT_USER, stateKey);
     ConsoleFileLogger logger(L"", false);
     MockServiceHost mockHost;
+    MockLogonBanner mockBanner; // Never touches real HKLM\...\Policies\System!
 
-    // 1. Test structured handoff with spaces in /COMPDESCR and /LOG + /D=C
     OperationState st;
     st.oldSid = L"S-1-5-21-111111111-222222222-333333333";
     st.newSid = L"S-1-5-21-444444444-555555555-666666666";
@@ -376,7 +404,7 @@ void TestStateStoreAndOrchestratorHandoff() {
     st.pendingConfig.logFilePath = L"C:\\My Logs\\shift run.log";
     EXPECT_TRUE(store.Save(st));
 
-    Orchestrator orch(logger, store, mockHost, false);
+    Orchestrator orch(logger, store, mockHost, mockBanner, false);
     auto spy = std::make_unique<SpyMutator>(0);
     SpyMutator* spyPtr = spy.get();
     orch.RegisterMutator(std::move(spy));
@@ -390,17 +418,18 @@ void TestStateStoreAndOrchestratorHandoff() {
     EXPECT_TRUE(spyPtr->capturedConfig.logFilePath == L"C:\\My Logs\\shift run.log");
     EXPECT_TRUE(mockHost.logoffCalled && mockHost.uninstallCalled && mockHost.powerCalled);
     EXPECT_TRUE(mockHost.powerAction == FinishAction::Reboot);
+    EXPECT_TRUE(mockBanner.restoreCalls == 1);
 
     auto afterClean = store.Load();
     EXPECT_TRUE(afterClean.has_value() && afterClean->status == L"Completed");
 
-    // 2. Test /REVERT restores savedMachineGuid, savedMachineId, and swaps SIDs
+    // Test /REVERT restores savedMachineGuid, savedMachineId, and swaps SIDs
     afterClean->hasPendingConfig = true;
     afterClean->pendingConfig.mode = ActionMode::Revert;
     afterClean->pendingConfig.computerName = afterClean->oldComputerName;
     EXPECT_TRUE(store.Save(*afterClean));
 
-    Orchestrator revertOrch(logger, store, mockHost, false);
+    Orchestrator revertOrch(logger, store, mockHost, mockBanner, false);
     auto revertSpy = std::make_unique<SpyMutator>(0);
     SpyMutator* revertPtr = revertSpy.get();
     revertOrch.RegisterMutator(std::move(revertSpy));
@@ -412,13 +441,13 @@ void TestStateStoreAndOrchestratorHandoff() {
     EXPECT_TRUE(revertPtr->capturedRestoreId.has_value() &&
                 *revertPtr->capturedRestoreId == L"{AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE}");
 
-    // 3. Test error propagation: errorsEncountered > 0 marks CompletedWithErrors & returns GeneralError
+    // Test error propagation: errorsEncountered > 0 marks CompletedWithErrors & returns GeneralError
     auto errState = store.Load();
     errState->hasPendingConfig = true;
     errState->pendingConfig.mode = ActionMode::Normal;
     EXPECT_TRUE(store.Save(*errState));
 
-    Orchestrator errOrch(logger, store, mockHost, false);
+    Orchestrator errOrch(logger, store, mockHost, mockBanner, false);
     errOrch.RegisterMutator(std::make_unique<SpyMutator>(3));
     const ExitCode errRc = errOrch.RunServiceWorker();
     EXPECT_TRUE(errRc == ExitCode::GeneralError);
@@ -431,12 +460,11 @@ void TestStateStoreAndOrchestratorHandoff() {
 void TestLogonBannerCrashSafety() {
     using namespace winsidshift;
 
-    const wchar_t* testPolicyKey = L"Software\\WinSidShift_BannerTest_Temp";
-    ::RegDeleteTreeW(HKEY_CURRENT_USER, testPolicyKey);
+    const std::wstring testPolicyKey = L"Software\\WinSidShift_BannerTest_Temp";
+    ::RegDeleteTreeW(HKEY_CURRENT_USER, testPolicyKey.c_str());
 
-    // Pre-populate a simulated corporate logon banner
     HKEY raw = nullptr;
-    EXPECT_TRUE(::RegCreateKeyExW(HKEY_CURRENT_USER, testPolicyKey, 0, nullptr, 0,
+    EXPECT_TRUE(::RegCreateKeyExW(HKEY_CURRENT_USER, testPolicyKey.c_str(), 0, nullptr, 0,
                                   KEY_ALL_ACCESS, nullptr, &raw, nullptr) == ERROR_SUCCESS);
     UniqueRegKey guard(raw);
     const std::wstring origCap = L"Corporate Notice";
@@ -450,24 +478,22 @@ void TestLogonBannerCrashSafety() {
     guard.reset();
 
     ConsoleFileLogger logger(L"", false);
+    LogonBanner banner(HKEY_CURRENT_USER, testPolicyKey);
     OperationState state;
 
-    // First activation captures original banner
-    EXPECT_TRUE(LogonBanner::ActivateAt(HKEY_CURRENT_USER, testPolicyKey, state, logger));
+    EXPECT_TRUE(banner.Activate(state, logger));
     EXPECT_TRUE(state.savedLegalNoticeCaption == origCap);
     EXPECT_TRUE(state.savedLegalNoticeText == origTxt);
 
-    // Simulated crash & second activation while WinSidShift's own banner is still active:
-    // MUST NOT overwrite savedLegalNoticeCaption/Text with WinSidShift's warning!
-    EXPECT_TRUE(LogonBanner::ActivateAt(HKEY_CURRENT_USER, testPolicyKey, state, logger));
+    // Second activation after simulated crash must NOT overwrite original banner
+    EXPECT_TRUE(banner.Activate(state, logger));
     EXPECT_TRUE(state.savedLegalNoticeCaption == origCap);
     EXPECT_TRUE(state.savedLegalNoticeText == origTxt);
 
-    // Restore brings back the original corporate banner
-    EXPECT_TRUE(LogonBanner::RestoreAt(HKEY_CURRENT_USER, testPolicyKey, state, logger));
+    EXPECT_TRUE(banner.Restore(state, logger));
 
     HKEY verify = nullptr;
-    EXPECT_TRUE(::RegOpenKeyExW(HKEY_CURRENT_USER, testPolicyKey, 0, KEY_READ, &verify) == ERROR_SUCCESS);
+    EXPECT_TRUE(::RegOpenKeyExW(HKEY_CURRENT_USER, testPolicyKey.c_str(), 0, KEY_READ, &verify) == ERROR_SUCCESS);
     UniqueRegKey vGuard(verify);
     wchar_t buf[128]{};
     DWORD sz = sizeof(buf);
@@ -475,7 +501,31 @@ void TestLogonBannerCrashSafety() {
                                    reinterpret_cast<LPBYTE>(buf), &sz) == ERROR_SUCCESS);
     EXPECT_TRUE(std::wstring(buf) == origCap);
 
-    ::RegDeleteTreeW(HKEY_CURRENT_USER, testPolicyKey);
+    ::RegDeleteTreeW(HKEY_CURRENT_USER, testPolicyKey.c_str());
+}
+
+void TestLogPathSecurity() {
+    using namespace winsidshift;
+
+    // Reject relative paths and parent traversal
+    EXPECT_TRUE(!LogPathSecurity::IsAbsoluteLocalPath(L"relative.log"));
+    EXPECT_TRUE(!LogPathSecurity::IsAbsoluteLocalPath(L"C:\\Windows\\..\\Temp\\x.log"));
+    EXPECT_TRUE(!LogPathSecurity::IsAbsoluteLocalPath(L"\\\\server\\share\\x.log"));
+    EXPECT_TRUE(LogPathSecurity::IsAbsoluteLocalPath(L"C:\\Windows\\Logs\\WinSidShift.log"));
+
+    // User's own temp folder is NOT owned by SYSTEM/Administrators/TrustedInstaller -> rejected for SYSTEM
+    const auto userTempLog = (std::filesystem::temp_directory_path() / L"winsidshift_untrusted.log").wstring();
+    EXPECT_TRUE(!LogPathSecurity::IsAdminOnlyLogDestination(userTempLog));
+
+    // %SystemRoot%\Logs is owned by TrustedInstaller and writable only by TrustedInstaller/SYSTEM/Admins
+    wchar_t winDir[MAX_PATH]{};
+    const UINT len = ::GetWindowsDirectoryW(winDir, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::wstring winLogs(winDir, len);
+        if (winLogs.back() != L'\\') winLogs.push_back(L'\\');
+        winLogs += L"Logs\\WinSidShift_CheckOnly.log";
+        EXPECT_TRUE(LogPathSecurity::IsAdminOnlyLogDestination(winLogs));
+    }
 }
 
 } // namespace
@@ -485,9 +535,10 @@ int wmain() {
     TestCliParser();
     TestSecurityDescriptorAndObjectAceRewriter();
     TestIsolatedRegistryMutator();
-    TestIsolatedNtfsMutator();
+    TestNtfsHelpersAndIsolatedTree();
     TestStateStoreAndOrchestratorHandoff();
     TestLogonBannerCrashSafety();
+    TestLogPathSecurity();
 
     if (g_failures == 0) {
         std::wcout << L"\nALL TESTS PASSED.\n";

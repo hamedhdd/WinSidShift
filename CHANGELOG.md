@@ -3,6 +3,18 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-14
+
+### Fixed
+- **Locked System Files in NTFS Stage (Medium)**: `NtfsAclMutator` now treats `ERROR_SHARING_VIOLATION` on known kernel-locked volume-root files (`pagefile.sys`, `swapfile.sys`, `hiberfil.sys`, `DumpStack.log.tmp`) as skipped rather than errors, preventing clean runs from always terminating as `CompletedWithErrors`; all real NTFS/registry errors now log the exact path and Win32 error code.
+- **OneDrive & Cloud Folders (Medium)**: `NtfsAclMutator` now checks `IsReparseTagNameSurrogate(fd.dwReserved0)` so only link-type reparse points (junctions, symlinks, mount points) are skipped, while cloud-file folders (OneDrive) and deduplicated directories are traversed and updated.
+- **Safe MSDTC CID Reset (Medium)**: Replaced partial `HKLM\SOFTWARE\Classes\CID` subkey renaming (which desynchronized `CID.Local` and MSDTC metadata) with scheduling a consistent `msdtc.exe -uninstall && msdtc.exe -install` via `RunOnce` using fully qualified `%SystemRoot%\System32` paths, with proper error counting.
+- **Test Isolation from Real `HKLM` Banner (Medium)**: Introduced `ILogonBanner` interface injected into `Orchestrator` so unit tests use `MockLogonBanner` and never touch `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System` even when run elevated.
+- **Strictly Read-Only Dry-Run & Hive Unload Checks (Low)**: Replaced `RegCreateKeyExW` backup fallback with `RegOpenKeyExW(..., REG_OPTION_BACKUP_RESTORE, ...)` so dry-run can never create a key; updated `/DRYRUN` warning wording; assigned unique per-profile mount names (`WinSidShift_TempHive_<n>`) and checked/logged `RegUnLoadKeyW` return codes.
+
+### Security
+- **Hardened `LocalSystem` Service Logging (Low / CWE-59)**: Service worker defaults to `%SystemRoot%\Logs\WinSidShift.log` (admin/SYSTEM-only ACL), canonicalizes relative `/LOG=` paths at CLI parse time, and validates custom `/LOG=` paths via `LogPathSecurity::IsAdminOnlyLogDestination` (no reparse points in path chain, admin/SYSTEM/TrustedInstaller owner, no low-privilege write ACEs) before `LocalSystem` writes to them.
+
 ## [0.2.0] - 2026-12-14
 
 ### Fixed

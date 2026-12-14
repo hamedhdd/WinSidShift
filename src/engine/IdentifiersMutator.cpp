@@ -25,7 +25,7 @@ bool DeleteRegValueIfPresent(HKEY root, const wchar_t* subKey, const wchar_t* va
     HKEY raw = nullptr;
     const LONG openSt = ::RegOpenKeyExW(root, subKey, 0, KEY_WRITE | KEY_WOW64_64KEY, &raw);
     if (openSt == ERROR_FILE_NOT_FOUND) {
-        return true; // Key absent; nothing to clear
+        return true;
     }
     if (openSt != ERROR_SUCCESS) {
         return false;
@@ -35,59 +35,64 @@ bool DeleteRegValueIfPresent(HKEY root, const wchar_t* subKey, const wchar_t* va
     return st == ERROR_SUCCESS || st == ERROR_FILE_NOT_FOUND;
 }
 
-// Renames actual GUID-named subkeys under HKLM\SOFTWARE\Classes\CID to freshly generated GUIDs.
-bool ResetMsdtcCidSubkeys(bool dryRun, ILogger& logger) {
-    HKEY rawCid = nullptr;
-    const REGSAM access = dryRun ? (KEY_READ | KEY_WOW64_64KEY) : (KEY_READ | KEY_WRITE | KEY_WOW64_64KEY);
-    const LONG openSt = ::RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CID", 0, access, &rawCid);
-    if (openSt == ERROR_FILE_NOT_FOUND) {
-        logger.Info(L"MSDTC CID key not present; skipping.");
+bool KeyExists(HKEY root, const wchar_t* subKey) {
+    HKEY raw = nullptr;
+    if (::RegOpenKeyExW(root, subKey, 0, KEY_READ | KEY_WOW64_64KEY, &raw) == ERROR_SUCCESS) {
+        ::RegCloseKey(raw);
+        return true;
+    }
+    return false;
+}
+
+std::wstring GetSystem32Dir() {
+    wchar_t buf[MAX_PATH]{};
+    const UINT len = ::GetSystemDirectoryW(buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::wstring dir(buf, len);
+        if (!dir.empty() && dir.back() != L'\\') {
+            dir.push_back(L'\\');
+        }
+        return dir;
+    }
+    return L"C:\\Windows\\System32\\";
+}
+
+// Safely schedules a clean MSDTC CID regeneration via RunOnce (msdtc -uninstall && msdtc -install)
+// on first boot so HKLM\SOFTWARE\Classes\CID, CID.Local, COM+ catalog, and MSDTC.LOG stay
+// completely consistent (avoiding partial/desynced CID key renames).
+bool ScheduleMsdtcCidReset(bool dryRun, ILogger& logger, std::uint64_t& errorsOut) {
+    if (!KeyExists(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CID")) {
+        logger.Info(L"MSDTC CID key not present; skipping MSDTC reset.");
         return false;
     }
-    if (openSt != ERROR_SUCCESS) {
-        logger.Warn(L"Could not open HKLM\\SOFTWARE\\Classes\\CID (error " + std::to_wstring(openSt) + L").");
-        return false;
-    }
-    UniqueRegKey cidGuard(rawCid);
 
-    DWORD subCount = 0;
-    DWORD maxLen = 0;
-    if (::RegQueryInfoKeyW(cidGuard.get(), nullptr, nullptr, nullptr, &subCount, &maxLen,
-                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS ||
-        subCount == 0) {
+    const std::wstring sys32 = GetSystem32Dir();
+    const std::wstring msdtcExe = sys32 + L"msdtc.exe";
+    const DWORD attrs = ::GetFileAttributesW(msdtcExe.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        logger.Info(L"msdtc.exe not present; skipping MSDTC reset.");
         return false;
     }
 
-    // Snapshot subkey names first (never rename while enumerating)
-    std::vector<std::wstring> cidKeys;
-    cidKeys.reserve(subCount);
-    std::vector<wchar_t> nameBuf(static_cast<std::size_t>(maxLen) + 2, L'\0');
-    for (DWORD i = 0; i < subCount; ++i) {
-        DWORD len = static_cast<DWORD>(nameBuf.size());
-        if (::RegEnumKeyExW(cidGuard.get(), i, nameBuf.data(), &len, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
-            cidKeys.emplace_back(nameBuf.data(), len);
-        }
+    const std::wstring cmdLine =
+        L"\"" + sys32 + L"cmd.exe\" /c \"\"" + msdtcExe + L"\" -uninstall && \"" + msdtcExe + L"\" -install\"";
+
+    if (dryRun) {
+        logger.Info(L"Scheduling MSDTC CID reset via RunOnce: " + cmdLine + L" [DRY-RUN]");
+        return true;
     }
 
-    bool anyRenamed = false;
-    for (const auto& oldGuid : cidKeys) {
-        const std::wstring newGuid = IdentifiersMutator::GenerateGuidString(false);
-        if (newGuid.empty()) {
-            continue;
-        }
-        if (dryRun) {
-            logger.Info(L"Resetting MSDTC CID subkey " + oldGuid + L" -> " + newGuid + L" [DRY-RUN]");
-            anyRenamed = true;
-        } else {
-            const LONG renSt = ::RegRenameKey(cidGuard.get(), oldGuid.c_str(), newGuid.c_str());
-            if (renSt == ERROR_SUCCESS) {
-                anyRenamed = true;
-            } else {
-                logger.Warn(L"Failed to rename MSDTC CID subkey " + oldGuid + L" (error " + std::to_wstring(renSt) + L")");
-            }
-        }
+    if (!WriteRegStringVal(HKEY_LOCAL_MACHINE,
+                           L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\RunOnce",
+                           L"WinSidShift_ResetMSDTC",
+                           cmdLine)) {
+        logger.Error(L"Failed to schedule MSDTC CID reset in HKLM\\...\\RunOnce.");
+        ++errorsOut;
+        return false;
     }
-    return anyRenamed;
+
+    logger.Info(L"Scheduled MSDTC CID reset on next boot (msdtc -uninstall && msdtc -install).");
+    return true;
 }
 
 } // namespace
@@ -166,9 +171,9 @@ ExitCode IdentifiersMutator::Execute(MutationContext& ctx) {
         }
     }
 
-    // 5. MSDTC CID (rename actual GUID subkeys under HKLM\SOFTWARE\Classes\CID)
-    if (!ctx.config.skipMsdtcCid) {
-        if (ResetMsdtcCidSubkeys(dry, ctx.logger)) {
+    // 5. MSDTC CID (safe RunOnce reinstall on first boot; skipped during /REVERT)
+    if (!ctx.config.skipMsdtcCid && ctx.config.mode != ActionMode::Revert) {
+        if (ScheduleMsdtcCidReset(dry, ctx.logger, ctx.stats.errorsEncountered)) {
             ++ctx.stats.identifiersReset;
         }
     }

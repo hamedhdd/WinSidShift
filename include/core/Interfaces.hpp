@@ -106,6 +106,14 @@ public:
     virtual ExitCode Execute(MutationContext& ctx) = 0;
 };
 
+// DIP: Logon-screen warning banner abstraction (prevents tests from touching HKLM).
+class ILogonBanner {
+public:
+    virtual ~ILogonBanner() = default;
+    virtual bool Activate(OperationState& state, ILogger& logger) = 0;
+    virtual bool Restore(const std::optional<OperationState>& state, ILogger& logger) = 0;
+};
+
 // DIP: Service host abstraction for LocalSystem background execution.
 class IServiceHost {
 public:

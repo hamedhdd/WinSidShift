@@ -2,13 +2,54 @@
 #include "engine/SecurityDescriptorRewriter.hpp"
 #include "core/WinHandle.hpp"
 
-#include <windows.h>
+#include <algorithm>
 #include <cwctype>
 
 namespace winsidshift {
 
+namespace {
+
+std::wstring ToLowerCopy(std::wstring s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) {
+        return static_cast<wchar_t>(std::towlower(c));
+    });
+    return s;
+}
+
+} // namespace
+
 bool NtfsAclMutator::ShouldRun(const MutationContext& ctx) const {
     return !ctx.config.noSidChange;
+}
+
+bool NtfsAclMutator::ShouldSkipReparseDirectory(DWORD fileAttributes, DWORD reparseTag) noexcept {
+    if ((fileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+        return false;
+    }
+    // Only skip link-type (name-surrogate) reparse points: junctions, symlinks, mount points.
+    // Cloud folders (OneDrive IO_REPARSE_TAG_CLOUD*) and deduplicated directories are NOT
+    // name surrogates and MUST be descended into so users keep access to their files.
+    return IsReparseTagNameSurrogate(reparseTag) != FALSE;
+}
+
+bool NtfsAclMutator::IsKnownLockedSystemFile(const std::wstring& fullPath) {
+    std::wstring p = fullPath;
+    if (p.rfind(L"\\\\?\\", 0) == 0) {
+        p.erase(0, 4);
+    }
+    // Only match kernel-locked files directly at a volume root (e.g., C:\pagefile.sys)
+    if (p.size() < 4 || p[1] != L':' || p[2] != L'\\') {
+        return false;
+    }
+    const std::wstring rel = p.substr(3);
+    if (rel.find(L'\\') != std::wstring::npos) {
+        return false;
+    }
+    const std::wstring leaf = ToLowerCopy(rel);
+    return leaf == L"pagefile.sys" ||
+           leaf == L"swapfile.sys" ||
+           leaf == L"hiberfil.sys" ||
+           leaf == L"dumpstack.log.tmp";
 }
 
 std::vector<std::wstring> NtfsAclMutator::EnumerateTargetDrives(const Config& config) {
@@ -53,6 +94,7 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
 
     bool hasSaclAccess = false;
     HANDLE rawHandle = INVALID_HANDLE_VALUE;
+    DWORD lastErr = ERROR_SUCCESS;
 
     if (ctx.config.dryRun) {
         rawHandle = ::CreateFileW(fullPath.c_str(), READ_CONTROL | ACCESS_SYSTEM_SECURITY,
@@ -62,6 +104,7 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
         } else {
             rawHandle = ::CreateFileW(fullPath.c_str(), READ_CONTROL,
                                       shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
+            lastErr = ::GetLastError();
         }
     } else {
         const DWORD fullDesired = READ_CONTROL | WRITE_DAC | WRITE_OWNER | ACCESS_SYSTEM_SECURITY;
@@ -72,10 +115,16 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
         } else {
             rawHandle = ::CreateFileW(fullPath.c_str(), READ_CONTROL | WRITE_DAC | WRITE_OWNER,
                                       shareFlags, nullptr, OPEN_EXISTING, openFlags, nullptr);
+            lastErr = ::GetLastError();
         }
     }
 
     if (rawHandle == INVALID_HANDLE_VALUE) {
+        if (lastErr == ERROR_SHARING_VIOLATION && IsKnownLockedSystemFile(fullPath)) {
+            ctx.logger.Debug(L"Skipping kernel-locked system file: " + fullPath);
+            return;
+        }
+        ctx.logger.Error(L"NTFS open failed (error " + std::to_wstring(lastErr) + L"): " + fullPath);
         ++ctx.stats.errorsEncountered;
         return;
     }
@@ -90,12 +139,16 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
     DWORD sdSize = 0;
     ::GetKernelObjectSecurity(fileGuard.get(), reqInfo, nullptr, 0, &sdSize);
     if (sdSize == 0) {
+        const DWORD err = ::GetLastError();
+        ctx.logger.Error(L"GetKernelObjectSecurity size query failed (error " + std::to_wstring(err) + L"): " + fullPath);
         ++ctx.stats.errorsEncountered;
         return;
     }
 
     std::vector<std::uint8_t> sdBuf(sdSize);
     if (!::GetKernelObjectSecurity(fileGuard.get(), reqInfo, sdBuf.data(), sdSize, &sdSize)) {
+        const DWORD err = ::GetLastError();
+        ctx.logger.Error(L"GetKernelObjectSecurity read failed (error " + std::to_wstring(err) + L"): " + fullPath);
         ++ctx.stats.errorsEncountered;
         return;
     }
@@ -103,6 +156,7 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
     auto rewritten = SecurityDescriptorRewriter::Rewrite(
         sdBuf.data(), ctx.oldMachineSid, ctx.newMachineSid);
     if (!rewritten.ok) {
+        ctx.logger.Error(L"SecurityDescriptorRewriter failed on: " + fullPath);
         ++ctx.stats.errorsEncountered;
         return;
     }
@@ -111,9 +165,10 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
     }
 
     if (!ctx.config.dryRun) {
-        // SetKernelObjectSecurity writes directly to this object's security descriptor
-        // WITHOUT re-propagating inherited ACEs down the subtree (O(1) per object, no quadratic walk).
+        // SetKernelObjectSecurity updates only this object's SD without quadratic subtree propagation.
         if (!::SetKernelObjectSecurity(fileGuard.get(), rewritten.changedInfo, rewritten.selfRelativeSd.data())) {
+            const DWORD err = ::GetLastError();
+            ctx.logger.Error(L"SetKernelObjectSecurity failed (error " + std::to_wstring(err) + L"): " + fullPath);
             ++ctx.stats.errorsEncountered;
             return;
         }
@@ -122,7 +177,6 @@ void NtfsAclMutator::ProcessSinglePath(const std::wstring& fullPath, MutationCon
 }
 
 void NtfsAclMutator::ProcessDirectoryTree(const std::wstring& rootPath, MutationContext& ctx) {
-    // Use extended-length prefix \\?\ for paths > MAX_PATH safely
     std::wstring base = rootPath;
     if (base.size() >= 2 && base[1] == L':' && base.rfind(L"\\\\?\\", 0) != 0) {
         base = L"\\\\?\\" + base;
@@ -131,7 +185,6 @@ void NtfsAclMutator::ProcessDirectoryTree(const std::wstring& rootPath, Mutation
         base.pop_back();
     }
 
-    // Iterative DFS stack to avoid stack overflow on deeply nested directories
     std::vector<std::wstring> stack;
     stack.push_back(base);
 
@@ -156,6 +209,11 @@ void NtfsAclMutator::ProcessDirectoryTree(const std::wstring& rootPath, Mutation
             nullptr,
             FIND_FIRST_EX_LARGE_FETCH);
         if (hFind == INVALID_HANDLE_VALUE) {
+            const DWORD err = ::GetLastError();
+            if (err != ERROR_FILE_NOT_FOUND && err != ERROR_NO_MORE_FILES) {
+                ctx.logger.Error(L"Directory enumeration failed (error " + std::to_wstring(err) + L"): " + currentDir);
+                ++ctx.stats.errorsEncountered;
+            }
             continue;
         }
         UniqueFindHandle findGuard(hFind);
@@ -172,11 +230,10 @@ void NtfsAclMutator::ProcessDirectoryTree(const std::wstring& rootPath, Mutation
             childPath += fd.cFileName;
 
             const bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-            const bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-
             if (isDir) {
-                // Skip junctions/symlinks to prevent cycles and cross-volume escapes
-                if (!isReparse) {
+                // Only skip name-surrogate reparse points (junctions, symlinks, mount points).
+                // Descend into OneDrive / cloud-file and deduplicated directories.
+                if (!ShouldSkipReparseDirectory(fd.dwFileAttributes, fd.dwReserved0)) {
                     stack.push_back(std::move(childPath));
                 }
             } else {

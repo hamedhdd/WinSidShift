@@ -9,22 +9,24 @@ namespace winsidshift {
 
 // Manages the Windows logon-screen warning banner (LegalNoticeCaption / LegalNoticeText)
 // while the background LocalSystem service is mutating the machine SID.
-class LogonBanner {
+class LogonBanner final : public ILogonBanner {
 public:
+    static constexpr const wchar_t* kDefaultPolicyPath =
+        L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Policies\\System";
     static constexpr const wchar_t* kDefaultCaption = L"WinSidShift - SID Change In Progress";
     static constexpr const wchar_t* kDefaultMessage =
         L"DO NOT LOG ON TO THIS COMPUTER AND DO NOT TURN OFF THE COMPUTER AT THIS TIME!";
 
-    // Reads current LegalNotice values into state (skipping if WinSidShift's own banner
-    // is already active from a crashed prior run), then installs the warning banner.
-    static bool Activate(OperationState& state, ILogger& logger);
+    explicit LogonBanner(
+        HKEY rootKey = HKEY_LOCAL_MACHINE,
+        std::wstring policySubKey = kDefaultPolicyPath);
 
-    // Restores saved LegalNotice values from state (or clears them if none were saved).
-    static bool Restore(const std::optional<OperationState>& state, ILogger& logger);
+    bool Activate(OperationState& state, ILogger& logger) override;
+    bool Restore(const std::optional<OperationState>& state, ILogger& logger) override;
 
-    // Testable overloads targeting an explicit registry key.
-    static bool ActivateAt(HKEY root, const wchar_t* subKeyPath, OperationState& state, ILogger& logger);
-    static bool RestoreAt(HKEY root, const wchar_t* subKeyPath, const std::optional<OperationState>& state, ILogger& logger);
+private:
+    HKEY rootKey_;
+    std::wstring policySubKey_;
 };
 
 } // namespace winsidshift

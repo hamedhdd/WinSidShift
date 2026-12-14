@@ -19,6 +19,7 @@ public:
         ILogger& logger,
         IStateStore& stateStore,
         IServiceHost& serviceHost,
+        ILogonBanner& logonBanner,
         bool registerDefaults = true);
 
     void RegisterMutator(std::unique_ptr<ISystemMutator> mutator);
@@ -27,7 +28,6 @@ public:
     ExitCode Run(const Config& config, const std::wstring& executablePath);
     ExitCode RunServiceWorker();
 
-    // Helper for reading current MachineGuid / MachineId before mutation.
     static std::wstring ReadCurrentMachineGuid();
     static std::wstring ReadCurrentMachineId();
 
@@ -43,6 +43,7 @@ private:
     ILogger& logger_;
     IStateStore& stateStore_;
     IServiceHost& serviceHost_;
+    ILogonBanner& logonBanner_;
     PreFlightRunner preFlight_;
     std::vector<std::unique_ptr<ISystemMutator>> mutators_;
 };
