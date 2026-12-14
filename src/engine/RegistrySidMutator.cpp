@@ -412,18 +412,19 @@ std::optional<DWORD> ReadSavedWSearchStartType() {
     return std::nullopt;
 }
 
-void SaveWSearchStartTypeIfNotSaved(DWORD startType) {
+bool SaveWSearchStartTypeIfNotSaved(DWORD startType) {
     // Never overwrite an existing saved start type from an earlier crashed run
     if (ReadSavedWSearchStartType().has_value()) {
-        return;
+        return true;
     }
     HKEY raw = nullptr;
     if (::RegCreateKeyExW(HKEY_LOCAL_MACHINE, kWinSidShiftStatePath, 0, nullptr, REG_OPTION_NON_VOLATILE,
-                          KEY_WRITE | KEY_WOW64_64KEY, nullptr, &raw, nullptr) == ERROR_SUCCESS) {
-        UniqueRegKey guard(raw);
-        ::RegSetValueExW(guard.get(), kSavedWSearchStartVal, 0, REG_DWORD,
-                         reinterpret_cast<const BYTE*>(&startType), sizeof(DWORD));
+                          KEY_WRITE | KEY_WOW64_64KEY, nullptr, &raw, nullptr) != ERROR_SUCCESS) {
+        return false;
     }
+    UniqueRegKey guard(raw);
+    return ::RegSetValueExW(guard.get(), kSavedWSearchStartVal, 0, REG_DWORD,
+                            reinterpret_cast<const BYTE*>(&startType), sizeof(DWORD)) == ERROR_SUCCESS;
 }
 
 void DeleteSavedWSearchStartType() {
@@ -458,11 +459,14 @@ public:
             auto* cfg = reinterpret_cast<LPQUERY_SERVICE_CONFIGW>(buf.data());
             if (::QueryServiceConfigW(svc.get(), cfg, needed, &needed) &&
                 cfg->dwStartType != SERVICE_DISABLED) {
-                SaveWSearchStartTypeIfNotSaved(cfg->dwStartType);
-                if (::ChangeServiceConfigW(svc.get(), SERVICE_NO_CHANGE, SERVICE_DISABLED,
-                                           SERVICE_NO_CHANGE, nullptr, nullptr, nullptr,
-                                           nullptr, nullptr, nullptr, nullptr)) {
-                    disabledTemporarily_ = true;
+                if (SaveWSearchStartTypeIfNotSaved(cfg->dwStartType)) {
+                    if (::ChangeServiceConfigW(svc.get(), SERVICE_NO_CHANGE, SERVICE_DISABLED,
+                                               SERVICE_NO_CHANGE, nullptr, nullptr, nullptr,
+                                               nullptr, nullptr, nullptr, nullptr)) {
+                        disabledTemporarily_ = true;
+                    }
+                } else {
+                    logger_.Warn(L"Could not persist WSearch start type; skipping temporary disable to avoid leaving Search disabled on crash.");
                 }
             }
         }
