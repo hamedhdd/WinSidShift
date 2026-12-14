@@ -3,6 +3,16 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.2] - 2026-12-14
+
+### Fixed
+- **Malformed `MachineGuid` Format Regression (High)**: Replaced hand-written `swprintf` GUID formatting (which had stray hyphens in the final 12-hex group) with Win32 `StringFromGUID2`, guaranteed to produce canonical `{8-4-4-4-12}` / `8-4-4-4-12` GUIDs; added `TestGenerateGuidString` validating outputs with `UuidFromStringW`.
+- **Explicit `FILE_READ_ATTRIBUTES` for Atomic Logger (Medium)**: Added `FILE_READ_ATTRIBUTES` to `CreateFileW` desired access in `ConsoleFileLogger` as required by `GetFileInformationByHandle`.
+- **Bounded MSDTC Boot Retry Limit & Service Verification (Low)**: Persisted `MsdtcResetAttempts` under `HKLM\SOFTWARE\WinSidShift` with a 3-attempt cap; `ExecuteMsdtcBootReset` now verifies `msdtc -install` exit code `0`, `MSDTC` service presence, and `HKLM\SOFTWARE\Classes\CID` presence, stopping after 3 failed boots to prevent endless uninstall/install loops.
+
+### Security
+- **Admin-Only Binary Staging for Boot Task (Medium / CWE-427, CWE-732)**: `ScheduleMsdtcBootResetTask` now copies the running executable into a protected admin/SYSTEM-only directory (`%SystemRoot%\WinSidShift\sidshift64.exe`, DACL `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`, verified with `LogPathSecurity::IsAdminOnlyLogDestination`) so the persistent `SYSTEM` boot task cannot be hijacked from a user-writable folder or fail if a USB drive is removed; cleans up the staged copy on completion, retry exhaustion, or `/REVERT`.
+
 ## [0.4.1] - 2026-12-14
 
 ### Fixed

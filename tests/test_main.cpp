@@ -2,6 +2,7 @@
 #include "core/Logger.hpp"
 #include "core/Sid.hpp"
 #include "core/WinHandle.hpp"
+#include "engine/IdentifiersMutator.hpp"
 #include "engine/NtfsAclMutator.hpp"
 #include "engine/Orchestrator.hpp"
 #include "engine/RegistrySidMutator.hpp"
@@ -11,6 +12,7 @@
 
 #include <windows.h>
 #include <aclapi.h>
+#include <rpc.h>
 #include <sddl.h>
 #include <cstring>
 #include <filesystem>
@@ -545,6 +547,31 @@ void TestLogPathSecurity() {
     std::filesystem::remove(tempLog, ec);
 }
 
+void TestGenerateGuidString() {
+    using namespace winsidshift;
+
+    const std::wstring plain1 = IdentifiersMutator::GenerateGuidString(false);
+    const std::wstring plain2 = IdentifiersMutator::GenerateGuidString(false);
+    const std::wstring braced = IdentifiersMutator::GenerateGuidString(true);
+
+    // Exact 8-4-4-4-12 lengths and distinctness
+    EXPECT_TRUE(plain1.size() == 36);
+    EXPECT_TRUE(plain2.size() == 36);
+    EXPECT_TRUE(plain1 != plain2);
+    EXPECT_TRUE(plain1[8] == L'-' && plain1[13] == L'-' && plain1[18] == L'-' && plain1[23] == L'-');
+
+    EXPECT_TRUE(braced.size() == 38);
+    EXPECT_TRUE(braced.front() == L'{' && braced.back() == L'}');
+
+    // Parse with Win32 UuidFromStringW to guarantee valid canonical GUID format
+    UUID parsedPlain{};
+    EXPECT_TRUE(::UuidFromStringW(reinterpret_cast<RPC_WSTR>(const_cast<wchar_t*>(plain1.c_str())), &parsedPlain) == RPC_S_OK);
+
+    std::wstring strippedBraced = braced.substr(1, braced.size() - 2);
+    UUID parsedBraced{};
+    EXPECT_TRUE(::UuidFromStringW(reinterpret_cast<RPC_WSTR>(const_cast<wchar_t*>(strippedBraced.c_str())), &parsedBraced) == RPC_S_OK);
+}
+
 } // namespace
 
 int wmain() {
@@ -556,6 +583,7 @@ int wmain() {
     TestStateStoreAndOrchestratorHandoff();
     TestLogonBannerCrashSafety();
     TestLogPathSecurity();
+    TestGenerateGuidString();
 
     if (g_failures == 0) {
         std::wcout << L"\nALL TESTS PASSED.\n";

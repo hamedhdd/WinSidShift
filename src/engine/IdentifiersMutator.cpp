@@ -1,11 +1,16 @@
 #include "engine/IdentifiersMutator.hpp"
+#include "core/Logger.hpp"
 #include "core/WinHandle.hpp"
 
 #include <windows.h>
 #include <comdef.h>
+#include <objbase.h>
 #include <rpc.h>
+#include <sddl.h>
 #include <taskschd.h>
+#include <algorithm>
 #include <cstdio>
+#include <cwctype>
 #include <vector>
 
 namespace winsidshift {
@@ -13,6 +18,9 @@ namespace winsidshift {
 namespace {
 
 constexpr const wchar_t* kMsdtcTaskName = L"WinSidShift_ResetMSDTC";
+constexpr const wchar_t* kStateKeyPath = L"SOFTWARE\\WinSidShift";
+constexpr const wchar_t* kMsdtcAttemptsValue = L"MsdtcResetAttempts";
+constexpr DWORD kMaxMsdtcAttempts = 3;
 
 std::wstring FormatHResult(HRESULT hr) {
     wchar_t buf[16]{};
@@ -31,6 +39,141 @@ std::wstring GetSelfExecutablePath() {
             return std::wstring(buf.data(), len);
         }
         buf.resize(buf.size() * 2, L'\0');
+    }
+}
+
+std::wstring GetWindowsDirWithSlash() {
+    wchar_t buf[MAX_PATH]{};
+    const UINT len = ::GetWindowsDirectoryW(buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::wstring dir(buf, len);
+        if (!dir.empty() && dir.back() != L'\\') {
+            dir.push_back(L'\\');
+        }
+        return dir;
+    }
+    return L"C:\\Windows\\";
+}
+
+std::wstring GetSystem32Dir() {
+    wchar_t buf[MAX_PATH]{};
+    const UINT len = ::GetSystemDirectoryW(buf, MAX_PATH);
+    if (len > 0 && len < MAX_PATH) {
+        std::wstring dir(buf, len);
+        if (!dir.empty() && dir.back() != L'\\') {
+            dir.push_back(L'\\');
+        }
+        return dir;
+    }
+    return L"C:\\Windows\\System32\\";
+}
+
+std::wstring GetStagedDirPath() {
+    return GetWindowsDirWithSlash() + L"WinSidShift";
+}
+
+std::wstring GetStagedExePath() {
+    return GetStagedDirPath() + L"\\sidshift64.exe";
+}
+
+// Copies the running executable into a protected admin/SYSTEM-only staging directory
+// (%SystemRoot%\WinSidShift\sidshift64.exe) so the boot task never depends on a
+// user-writable folder or removable USB drive (prevents SYSTEM binary swapping).
+bool StageExecutableForBootTask(ILogger& logger, std::wstring& stagedPathOut) {
+    const std::wstring selfExe = GetSelfExecutablePath();
+    if (selfExe.empty()) {
+        logger.Error(L"Could not resolve current executable path for boot task staging.");
+        return false;
+    }
+
+    const std::wstring stageDir = GetStagedDirPath();
+    const std::wstring stageExe = GetStagedExePath();
+
+    // Protected DACL: Full Control ONLY for NT AUTHORITY\SYSTEM and BUILTIN\Administrators
+    PSECURITY_DESCRIPTOR rawSd = nullptr;
+    if (!::ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", SDDL_REVISION_1, &rawSd, nullptr) ||
+        rawSd == nullptr) {
+        logger.Error(L"Failed to build protected security descriptor for staging directory.");
+        return false;
+    }
+    UniqueLocalMem<void> sdGuard(rawSd);
+
+    SECURITY_ATTRIBUTES sa{};
+    sa.nLength = sizeof(sa);
+    sa.lpSecurityDescriptor = rawSd;
+    sa.bInheritHandle = FALSE;
+
+    if (!::CreateDirectoryW(stageDir.c_str(), &sa)) {
+        const DWORD err = ::GetLastError();
+        if (err != ERROR_ALREADY_EXISTS) {
+            logger.Error(L"Failed to create staging directory " + stageDir + L" (error " + std::to_wstring(err) + L").");
+            return false;
+        }
+    }
+
+    // Verify the staging path passes strict admin-only allowlist & ancestor symlink checks
+    if (!LogPathSecurity::IsAdminOnlyLogDestination(stageExe)) {
+        logger.Error(L"Staging path failed strict admin-only directory security check: " + stageExe);
+        return false;
+    }
+
+    if (!::CopyFileW(selfExe.c_str(), stageExe.c_str(), FALSE)) {
+        const DWORD err = ::GetLastError();
+        logger.Error(L"Failed to copy executable to " + stageExe + L" (error " + std::to_wstring(err) + L").");
+        return false;
+    }
+
+    stagedPathOut = stageExe;
+    return true;
+}
+
+void CleanupStagedExecutable(ILogger& logger) {
+    const std::wstring stageExe = GetStagedExePath();
+    const std::wstring stageDir = GetStagedDirPath();
+
+    if (::GetFileAttributesW(stageExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (!::DeleteFileW(stageExe.c_str())) {
+            // Running binary cannot delete itself immediately; schedule removal on next reboot.
+            if (::MoveFileExW(stageExe.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT)) {
+                logger.Info(L"Scheduled staged executable cleanup on next reboot: " + stageExe);
+            }
+        }
+    }
+    if (::GetFileAttributesW(stageDir.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (!::RemoveDirectoryW(stageDir.c_str())) {
+            ::MoveFileExW(stageDir.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+        }
+    }
+}
+
+DWORD IncrementMsdtcAttemptCounter() {
+    HKEY raw = nullptr;
+    if (::RegCreateKeyExW(HKEY_LOCAL_MACHINE, kStateKeyPath, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                          KEY_READ | KEY_WRITE | KEY_WOW64_64KEY, nullptr, &raw, nullptr) != ERROR_SUCCESS) {
+        return 1;
+    }
+    UniqueRegKey guard(raw);
+
+    DWORD count = 0;
+    DWORD type = 0;
+    DWORD size = sizeof(DWORD);
+    if (::RegQueryValueExW(guard.get(), kMsdtcAttemptsValue, nullptr, &type,
+                           reinterpret_cast<LPBYTE>(&count), &size) != ERROR_SUCCESS ||
+        type != REG_DWORD) {
+        count = 0;
+    }
+    ++count;
+    ::RegSetValueExW(guard.get(), kMsdtcAttemptsValue, 0, REG_DWORD,
+                     reinterpret_cast<const BYTE*>(&count), sizeof(DWORD));
+    return count;
+}
+
+void ClearMsdtcAttemptCounter() {
+    HKEY raw = nullptr;
+    if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kStateKeyPath, 0, KEY_WRITE | KEY_WOW64_64KEY, &raw) == ERROR_SUCCESS) {
+        UniqueRegKey guard(raw);
+        ::RegDeleteValueW(guard.get(), kMsdtcAttemptsValue);
     }
 }
 
@@ -68,17 +211,13 @@ bool KeyExists(HKEY root, const wchar_t* subKey) {
     return false;
 }
 
-std::wstring GetSystem32Dir() {
-    wchar_t buf[MAX_PATH]{};
-    const UINT len = ::GetSystemDirectoryW(buf, MAX_PATH);
-    if (len > 0 && len < MAX_PATH) {
-        std::wstring dir(buf, len);
-        if (!dir.empty() && dir.back() != L'\\') {
-            dir.push_back(L'\\');
-        }
-        return dir;
+bool MsdtcServiceExists() {
+    UniqueScHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    if (!scm) {
+        return false;
     }
-    return L"C:\\Windows\\System32\\";
+    UniqueScHandle svc(::OpenServiceW(scm.get(), L"MSDTC", SERVICE_QUERY_STATUS));
+    return svc != nullptr;
 }
 
 bool RunHiddenProcess(const std::wstring& exePath, const std::wstring& args, DWORD& exitCodeOut, DWORD& win32ErrOut) {
@@ -111,7 +250,7 @@ bool RunHiddenProcess(const std::wstring& exePath, const std::wstring& args, DWO
     UniqueHandle procGuard(pi.hProcess);
     UniqueHandle threadGuard(pi.hThread);
 
-    const DWORD waitRc = ::WaitForSingleObject(procGuard.get(), 120000); // 120s timeout
+    const DWORD waitRc = ::WaitForSingleObject(procGuard.get(), 120000);
     if (waitRc != WAIT_OBJECT_0) {
         win32ErrOut = (waitRc == WAIT_TIMEOUT) ? ERROR_TIMEOUT : ::GetLastError();
         return false;
@@ -172,10 +311,6 @@ bool RemoveMsdtcBootTaskIfPresent(bool dryRun, ILogger& logger, std::uint64_t& e
     return removedOrAbsent;
 }
 
-// Registers a one-time boot-triggered (TASK_TRIGGER_BOOT) Scheduled Task running as
-// NT AUTHORITY\SYSTEM invoking `sidshift64.exe /MSDTCRESET`.
-// That handler checks exit codes for both `msdtc -uninstall` and `msdtc -install`, logs
-// results, and deletes the scheduled task ONLY when `msdtc -install` succeeds.
 bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& errorsOut) {
     if (!KeyExists(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CID")) {
         logger.Info(L"MSDTC CID key not present; skipping MSDTC reset.");
@@ -190,18 +325,19 @@ bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& err
         return false;
     }
 
-    const std::wstring selfExe = GetSelfExecutablePath();
-    if (selfExe.empty()) {
-        logger.Error(L"Could not resolve WinSidShift executable path for MSDTC boot task.");
+    if (dryRun) {
+        logger.Info(L"Scheduling one-time SYSTEM boot task (\\WinSidShift_ResetMSDTC) -> \"" +
+                    GetStagedExePath() + L"\" /MSDTCRESET [DRY-RUN].");
+        return true;
+    }
+
+    // Stage executable into protected admin/SYSTEM-only directory (%SystemRoot%\WinSidShift)
+    std::wstring stagedExe;
+    if (!StageExecutableForBootTask(logger, stagedExe)) {
         ++errorsOut;
         return false;
     }
-
-    if (dryRun) {
-        logger.Info(L"Scheduling one-time SYSTEM boot task (\\WinSidShift_ResetMSDTC) -> \"" +
-                    selfExe + L"\" /MSDTCRESET [DRY-RUN].");
-        return true;
-    }
+    ClearMsdtcAttemptCounter();
 
     const HRESULT hrInit = ::CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     const bool shouldUninit = SUCCEEDED(hrInit);
@@ -224,7 +360,6 @@ bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& err
                 ITaskDefinition* pTask = nullptr;
                 hr = pService->NewTask(0, &pTask);
                 if (SUCCEEDED(hr) && pTask != nullptr) {
-                    // Principal: NT AUTHORITY\SYSTEM with highest privileges
                     IPrincipal* pPrincipal = nullptr;
                     failedStep = L"get_Principal";
                     hr = pTask->get_Principal(&pPrincipal);
@@ -235,7 +370,6 @@ bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& err
                         pPrincipal->Release();
                     }
 
-                    // Settings: hidden, run on battery, start when available
                     if (SUCCEEDED(hr)) {
                         ITaskSettings* pSettings = nullptr;
                         failedStep = L"get_Settings";
@@ -249,7 +383,6 @@ bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& err
                         }
                     }
 
-                    // Trigger: ONSTART (at system boot, before any user logs on)
                     if (SUCCEEDED(hr)) {
                         ITriggerCollection* pTriggers = nullptr;
                         failedStep = L"get_Triggers";
@@ -266,7 +399,6 @@ bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& err
                         }
                     }
 
-                    // Single self-verifying action: sidshift64.exe /MSDTCRESET
                     if (SUCCEEDED(hr)) {
                         IActionCollection* pActions = nullptr;
                         failedStep = L"get_Actions";
@@ -282,7 +414,7 @@ bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& err
                                 pAction->Release();
                                 if (SUCCEEDED(hr) && pExec != nullptr) {
                                     failedStep = L"IExecAction::put_Path";
-                                    hr = pExec->put_Path(_bstr_t(selfExe.c_str()));
+                                    hr = pExec->put_Path(_bstr_t(stagedExe.c_str()));
                                     if (SUCCEEDED(hr)) {
                                         failedStep = L"IExecAction::put_Arguments";
                                         hr = pExec->put_Arguments(_bstr_t(L"/MSDTCRESET"));
@@ -326,11 +458,13 @@ bool ScheduleMsdtcBootResetTask(bool dryRun, ILogger& logger, std::uint64_t& err
     if (!registered) {
         logger.Error(std::wstring(L"Failed to register MSDTC boot task (\\WinSidShift_ResetMSDTC) at step ") +
                      failedStep + L" (HRESULT " + FormatHResult(hr) + L").");
+        CleanupStagedExecutable(logger);
         ++errorsOut;
         return false;
     }
 
-    logger.Info(L"Registered one-time SYSTEM boot task (\\WinSidShift_ResetMSDTC) -> /MSDTCRESET.");
+    logger.Info(L"Registered one-time SYSTEM boot task (\\WinSidShift_ResetMSDTC) -> \"" +
+                stagedExe + L"\" /MSDTCRESET.");
     return true;
 }
 
@@ -341,49 +475,80 @@ std::wstring IdentifiersMutator::GenerateGuidString(bool withBraces) {
     if (::UuidCreate(&guid) != RPC_S_OK) {
         return {};
     }
-    wchar_t buf[48]{};
-    std::swprintf(
-        buf, sizeof(buf) / sizeof(buf[0]),
-        withBraces
-            ? L"{%08lX-%04hX-%04hX-%02hhX%02hhX-%02hhX%02hhX%02hhX%02hhX%02hhX%02hhX}"
-            : L"%08lx-%04hx-%04hx-%02hhx%02hhx-%02hhx%02hhx-%02hhx%02hhx-%02hhx%02hhx",
-        guid.Data1, guid.Data2, guid.Data3,
-        guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3],
-        guid.Data4[4], guid.Data4[5], guid.Data4[6], guid.Data4[7]);
-    return std::wstring(buf);
+
+    // Use Win32 StringFromGUID2 — guaranteed {8-4-4-4-12} format (38 chars + NUL).
+    wchar_t buf[40]{};
+    const int chars = ::StringFromGUID2(guid, buf, static_cast<int>(std::size(buf)));
+    if (chars != 39) {
+        return {};
+    }
+
+    std::wstring result(buf);
+    if (!withBraces) {
+        // Strip leading '{' and trailing '}' and lowercase to match MachineGuid format
+        result = result.substr(1, result.size() - 2);
+        std::transform(result.begin(), result.end(), result.begin(), [](wchar_t c) {
+            return static_cast<wchar_t>(std::towlower(c));
+        });
+    }
+    return result;
 }
 
 ExitCode IdentifiersMutator::ExecuteMsdtcBootReset(ILogger& logger) {
+    const DWORD attempt = IncrementMsdtcAttemptCounter();
     const std::wstring msdtcExe = GetSystem32Dir() + L"msdtc.exe";
-    logger.Info(L"Starting boot-time MSDTC CID reset via " + msdtcExe + L"...");
+    logger.Info(L"Starting boot-time MSDTC CID reset (attempt " + std::to_wstring(attempt) +
+                L"/" + std::to_wstring(kMaxMsdtcAttempts) + L") via " + msdtcExe + L"...");
 
-    DWORD exitCode = 0;
+    DWORD uninstallExit = 0;
+    DWORD installExit = 0;
     DWORD win32Err = ERROR_SUCCESS;
 
-    if (!RunHiddenProcess(msdtcExe, L"-uninstall", exitCode, win32Err)) {
-        logger.Error(L"Failed to run msdtc -uninstall (Win32 error " + std::to_wstring(win32Err) +
-                     L"). Keeping scheduled task for retry on next boot.");
-        return ExitCode::SystemError;
-    }
-    logger.Info(L"msdtc -uninstall exited with code " + std::to_wstring(exitCode) + L".");
-    // Proceed to -install even if -uninstall returned non-zero (e.g., already partially uninstalled
-    // from an earlier retry) so we always ensure MSDTC ends up installed.
-
-    if (!RunHiddenProcess(msdtcExe, L"-install", exitCode, win32Err)) {
-        logger.Error(L"Failed to run msdtc -install (Win32 error " + std::to_wstring(win32Err) +
-                     L"). Keeping scheduled task so MSDTC installation retries on next boot.");
-        return ExitCode::SystemError;
-    }
-    if (exitCode != 0) {
-        logger.Error(L"msdtc -install returned non-zero exit code " + std::to_wstring(exitCode) +
-                     L". Keeping scheduled task so MSDTC installation retries on next boot.");
-        return ExitCode::SystemError;
+    if (!RunHiddenProcess(msdtcExe, L"-uninstall", uninstallExit, win32Err)) {
+        logger.Error(L"Failed to launch msdtc -uninstall (Win32 error " + std::to_wstring(win32Err) + L").");
+    } else {
+        logger.Info(L"msdtc -uninstall exited with code " + std::to_wstring(uninstallExit) + L".");
     }
 
-    logger.Info(L"msdtc -install succeeded (exit code 0). Removing one-time boot task...");
-    std::uint64_t cleanupErrors = 0;
-    RemoveMsdtcBootTaskIfPresent(false, logger, cleanupErrors);
-    return cleanupErrors == 0 ? ExitCode::Ok : ExitCode::GeneralError;
+    bool installLaunched = RunHiddenProcess(msdtcExe, L"-install", installExit, win32Err);
+    if (!installLaunched) {
+        logger.Error(L"Failed to launch msdtc -install (Win32 error " + std::to_wstring(win32Err) + L").");
+    } else {
+        logger.Info(L"msdtc -install exited with code " + std::to_wstring(installExit) + L".");
+    }
+
+    // Verify MSDTC installation state (both exit code and service/CID registry presence)
+    const bool svcPresent = MsdtcServiceExists();
+    const bool cidPresent = KeyExists(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CID");
+    const bool succeeded = installLaunched && installExit == 0 && svcPresent && cidPresent;
+
+    if (succeeded) {
+        logger.Info(L"MSDTC reinstall verified (exit=0, service=present, CID=present). Cleaning up boot task and staged binary.");
+        std::uint64_t cleanupErrors = 0;
+        RemoveMsdtcBootTaskIfPresent(false, logger, cleanupErrors);
+        ClearMsdtcAttemptCounter();
+        CleanupStagedExecutable(logger);
+        return cleanupErrors == 0 ? ExitCode::Ok : ExitCode::GeneralError;
+    }
+
+    logger.Error(L"MSDTC reinstall check failed (launched=" + std::wstring(installLaunched ? L"true" : L"false") +
+                 L", exit=" + std::to_wstring(installExit) +
+                 L", service=" + std::wstring(svcPresent ? L"present" : L"missing") +
+                 L", CID=" + std::wstring(cidPresent ? L"present" : L"missing") + L").");
+
+    if (attempt >= kMaxMsdtcAttempts) {
+        logger.Error(L"MSDTC reset reached maximum retries (" + std::to_wstring(kMaxMsdtcAttempts) +
+                     L"). Removing boot task to stop retry loop; run 'msdtc -install' manually if MSDTC is missing.");
+        std::uint64_t cleanupErrors = 0;
+        RemoveMsdtcBootTaskIfPresent(false, logger, cleanupErrors);
+        ClearMsdtcAttemptCounter();
+        CleanupStagedExecutable(logger);
+        return ExitCode::GeneralError;
+    }
+
+    logger.Warn(L"Keeping \\WinSidShift_ResetMSDTC for retry on next boot (attempt " +
+                std::to_wstring(attempt) + L"/" + std::to_wstring(kMaxMsdtcAttempts) + L").");
+    return ExitCode::SystemError;
 }
 
 bool IdentifiersMutator::ShouldRun(const MutationContext& ctx) const {
@@ -443,10 +608,14 @@ ExitCode IdentifiersMutator::Execute(MutationContext& ctx) {
         }
     }
 
-    // 5. MSDTC CID: register one-time boot-triggered SYSTEM task -> /MSDTCRESET; remove pending task on /REVERT
+    // 5. MSDTC CID: stage exe into %SystemRoot%\WinSidShift and register SYSTEM boot task; remove + clean up on /REVERT
     if (!ctx.config.skipMsdtcCid) {
         if (ctx.config.mode == ActionMode::Revert) {
             RemoveMsdtcBootTaskIfPresent(dry, ctx.logger, ctx.stats.errorsEncountered);
+            if (!dry) {
+                ClearMsdtcAttemptCounter();
+                CleanupStagedExecutable(ctx.logger);
+            }
         } else if (ScheduleMsdtcBootResetTask(dry, ctx.logger, ctx.stats.errorsEncountered)) {
             ++ctx.stats.identifiersReset;
         }

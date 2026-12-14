@@ -175,10 +175,10 @@ ConsoleFileLogger::ConsoleFileLogger(const std::wstring& logFilePath, bool echoT
     }
 
     // Open atomically with FILE_FLAG_OPEN_REPARSE_POINT so we never follow a symlink,
-    // then verify FILE_ATTRIBUTE_REPARSE_POINT directly on the open handle (zero TOCTOU).
+    // including FILE_READ_ATTRIBUTES explicitly for GetFileInformationByHandle (zero TOCTOU).
     HANDLE raw = ::CreateFileW(
         logFilePath.c_str(),
-        FILE_APPEND_DATA | SYNCHRONIZE,
+        FILE_APPEND_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         nullptr,
         OPEN_ALWAYS,
