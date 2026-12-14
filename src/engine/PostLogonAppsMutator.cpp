@@ -210,6 +210,7 @@ std::wstring PostLogonAppsMutator::BuildPostLogonScript(
     std::wstring excludeArr = L"@(";
     bool firstInc = true;
     bool firstExc = true;
+    bool hasIncludeToken = false;
     for (const auto& tok : tokens) {
         if (tok[0] == L'-' && tok.size() > 1) {
             if (!firstExc) excludeArr += L", ";
@@ -219,14 +220,15 @@ std::wstring PostLogonAppsMutator::BuildPostLogonScript(
             if (!firstInc) includeArr += L", ";
             includeArr += L"'" + tok + L"'";
             firstInc = false;
+            hasIncludeToken = true;
         }
     }
     includeArr += L")";
     excludeArr += L")";
 
-    // /RESETALLAPPS or an explicit /RESETAPPS= / /RESETAPPSFILE= enables Reset-AppxPackage
-    // for matching apps (admin context only on Windows 11); default mode re-registers without resetting data.
-    const bool doReset = resetAllApps || !tokens.empty();
+    // Reset-AppxPackage runs ONLY when /RESETALLAPPS is set OR the filter contains at least one
+    // explicit include pattern (an exclude-only filter like /RESETAPPS=-*Xbox* must NEVER wipe all apps).
+    const bool doReset = resetAllApps || hasIncludeToken;
 
     std::wstring ps;
     ps += L"# WinSidShift Post-Logon Per-User UWP / Store App & Security Center Repair\n";
@@ -298,79 +300,96 @@ std::wstring PostLogonAppsMutator::BuildPostLogonScript(
     ps += L"}\n\n";
 
     ps += L"# Load this user's own renamed per-user AppxAllUserStore entries (excludes other users' apps)\n";
-    ps += L"$userStoreKey = \"HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\$curSid\"\n";
-    ps += L"$userOwnedFullNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)\n";
-    ps += L"if (Test-Path $userStoreKey) {\n";
-    ps += L"    Get-ChildItem -Path $userStoreKey -ErrorAction SilentlyContinue | ForEach-Object {\n";
-    ps += L"        [void]$userOwnedFullNames.Add($_.PSChildName)\n";
-    ps += L"    }\n";
-    ps += L"}\n\n";
+    ps += L"try {\n";
+    ps += L"    $userStoreKey = \"HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\$curSid\"\n";
+    ps += L"    $userOwnedFullNames = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)\n";
+    ps += L"    if (Test-Path $userStoreKey) {\n";
+    ps += L"        Get-ChildItem -Path $userStoreKey -ErrorAction SilentlyContinue | ForEach-Object {\n";
+    ps += L"            [void]$userOwnedFullNames.Add($_.PSChildName)\n";
+    ps += L"        }\n";
+    ps += L"    }\n\n";
 
-    ps += L"$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n";
-    ps += L"$hasResetCmd = [bool](Get-Command Reset-AppxPackage -ErrorAction SilentlyContinue)\n\n";
+    ps += L"    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)\n";
+    ps += L"    $hasResetCmd = [bool](Get-Command Reset-AppxPackage -ErrorAction SilentlyContinue)\n\n";
 
-    // Elevated Admin path: scope strictly to SystemApps + packages belonging to this user's old/new SID, skipping IsFramework
-    ps += L"if ($isAdmin) {\n";
-    ps += L"    $pkgs = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue\n";
-    ps += L"    foreach ($pkg in $pkgs) {\n";
-    ps += L"        if ($pkg.IsFramework -or $pkg.IsResourcePackage) { continue }\n";
-    ps += L"        if (-not (Test-AppSelected $pkg.PackageFamilyName $pkg.Name)) { continue }\n";
-    ps += L"        $loc = if ($pkg.InstallLocation) { $pkg.InstallLocation.ToLowerInvariant() } else { '' }\n";
-    ps += L"        $isSysApp = $loc.StartsWith($sysAppsRoot)\n";
-    ps += L"        $belongsToUser = $isSysApp -or $userOwnedFullNames.Contains($pkg.PackageFullName)\n";
-    ps += L"        if (-not $belongsToUser -and $pkg.PackageUserInformation) {\n";
-    ps += L"            foreach ($uinfo in $pkg.PackageUserInformation) {\n";
-    ps += L"                $usid = $uinfo.UserSecurityId.Sid\n";
-    ps += L"                if (($oldUserSid -and $usid -eq $oldUserSid) -or ($usid -eq $curSid)) {\n";
-    ps += L"                    $belongsToUser = $true; break\n";
+    // Elevated Admin path: scope strictly to SystemApps + packages belonging to this user's old/new SID, skipping IsFramework & empty InstallLocation
+    ps += L"    if ($isAdmin) {\n";
+    ps += L"        $pkgs = Get-AppxPackage -AllUsers -ErrorAction SilentlyContinue\n";
+    ps += L"        foreach ($pkg in $pkgs) {\n";
+    ps += L"            if ($pkg.IsFramework -or $pkg.IsResourcePackage) { continue }\n";
+    ps += L"            if ([string]::IsNullOrWhiteSpace($pkg.InstallLocation)) { continue }\n";
+    ps += L"            if (-not (Test-AppSelected $pkg.PackageFamilyName $pkg.Name)) { continue }\n";
+    ps += L"            $loc = $pkg.InstallLocation.ToLowerInvariant()\n";
+    ps += L"            $isSysApp = $loc.StartsWith($sysAppsRoot)\n";
+    ps += L"            $belongsToUser = $isSysApp -or $userOwnedFullNames.Contains($pkg.PackageFullName)\n";
+    ps += L"            if (-not $belongsToUser -and $pkg.PackageUserInformation) {\n";
+    ps += L"                foreach ($uinfo in $pkg.PackageUserInformation) {\n";
+    ps += L"                    $rawUid = $uinfo.UserSecurityId\n";
+    ps += L"                    $usid = if ($rawUid -is [string]) { $rawUid } elseif ($rawUid -and $rawUid.Sid) { $rawUid.Sid } elseif ($rawUid) { \"$rawUid\" } else { $null }\n";
+    ps += L"                    if (($oldUserSid -and $usid -eq $oldUserSid) -or ($usid -eq $curSid)) {\n";
+    ps += L"                        $belongsToUser = $true; break\n";
+    ps += L"                    }\n";
+    ps += L"                }\n";
+    ps += L"            }\n";
+    ps += L"            if (-not $belongsToUser) { continue }\n";
+    ps += L"            $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'\n";
+    ps += L"            if (Test-Path $manifest) {\n";
+    ps += L"                Invoke-RegisterManifest $manifest $pkg.PackageFamilyName\n";
+    ps += L"                if ($doReset -and $hasResetCmd) {\n";
+    ps += L"                    try { Reset-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop } catch {}\n";
     ps += L"                }\n";
     ps += L"            }\n";
     ps += L"        }\n";
-    ps += L"        if (-not $belongsToUser) { continue }\n";
-    ps += L"        $manifest = Join-Path $pkg.InstallLocation 'AppxManifest.xml'\n";
-    ps += L"        if (Test-Path $manifest) {\n";
-    ps += L"            Invoke-RegisterManifest $manifest $pkg.PackageFamilyName\n";
-    ps += L"            if ($doReset -and $hasResetCmd) {\n";
-    ps += L"                try { Reset-AppxPackage -Package $pkg.PackageFullName -ErrorAction Stop } catch {}\n";
+    ps += L"    } else {\n";
+    // Standard-user path: SystemApps + InboxApplications + THIS user's own AppxAllUserStore\<curSid> (never other users' apps)
+    ps += L"        $sysApps = Join-Path $env:SystemRoot 'SystemApps'\n";
+    ps += L"        Get-ChildItem -Path $sysApps -Directory -ErrorAction SilentlyContinue | ForEach-Object {\n";
+    ps += L"            if (-not (Test-AppSelected $_.Name $_.Name)) { return }\n";
+    ps += L"            $manifest = Join-Path $_.FullName 'AppxManifest.xml'\n";
+    ps += L"            if (Test-Path $manifest) { Invoke-RegisterManifest $manifest $_.Name }\n";
+    ps += L"        }\n";
+    ps += L"        $inboxKey = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\InboxApplications'\n";
+    ps += L"        Get-ChildItem -Path $inboxKey -ErrorAction SilentlyContinue | ForEach-Object {\n";
+    ps += L"            if (-not (Test-AppSelected $_.PSChildName $_.PSChildName)) { return }\n";
+    ps += L"            $m = (Get-ItemProperty -Path $_.PSPath -ErrorAction SilentlyContinue).Path\n";
+    ps += L"            if ($m -and (Test-Path $m)) { Invoke-RegisterManifest $m $_.PSChildName }\n";
+    ps += L"        }\n";
+    ps += L"        foreach ($fullName in $userOwnedFullNames) {\n";
+    ps += L"            $parts = $fullName -split '_'\n";
+    ps += L"            if ($parts.Count -ge 2) {\n";
+    ps += L"                $pfn = \"$($parts[0])_$($parts[-1])\"\n";
+    ps += L"                if (-not (Test-AppSelected $pfn $parts[0])) { continue }\n";
+    ps += L"                Invoke-RegisterFamily $pfn\n";
     ps += L"            }\n";
     ps += L"        }\n";
     ps += L"    }\n";
-    ps += L"} else {\n";
-    // Standard-user path: SystemApps + InboxApplications + THIS user's own AppxAllUserStore\<curSid> (never other users' apps)
-    ps += L"    $sysApps = Join-Path $env:SystemRoot 'SystemApps'\n";
-    ps += L"    Get-ChildItem -Path $sysApps -Directory -ErrorAction SilentlyContinue | ForEach-Object {\n";
-    ps += L"        if (-not (Test-AppSelected $_.Name $_.Name)) { return }\n";
-    ps += L"        $manifest = Join-Path $_.FullName 'AppxManifest.xml'\n";
-    ps += L"        if (Test-Path $manifest) { Invoke-RegisterManifest $manifest $_.Name }\n";
-    ps += L"    }\n";
-    ps += L"    $inboxKey = 'HKLM:\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\InboxApplications'\n";
-    ps += L"    Get-ChildItem -Path $inboxKey -ErrorAction SilentlyContinue | ForEach-Object {\n";
-    ps += L"        if (-not (Test-AppSelected $_.PSChildName $_.PSChildName)) { return }\n";
-    ps += L"        $m = (Get-ItemProperty -Path $_.PSPath -ErrorAction SilentlyContinue).Path\n";
-    ps += L"        if ($m -and (Test-Path $m)) { Invoke-RegisterManifest $m $_.PSChildName }\n";
-    ps += L"    }\n";
-    ps += L"    foreach ($fullName in $userOwnedFullNames) {\n";
-    ps += L"        $parts = $fullName -split '_'\n";
-    ps += L"        if ($parts.Count -ge 2) {\n";
-    ps += L"            $pfn = \"$($parts[0])_$($parts[-1])\"\n";
-    ps += L"            if (-not (Test-AppSelected $pfn $parts[0])) { continue }\n";
-    ps += L"            Invoke-RegisterFamily $pfn\n";
+    ps += L"} catch {\n";
+    ps += L"    $failed++\n";
+    ps += L"    Write-Log \"UNEXPECTED ERROR during post-logon repair: $($_.Exception.Message)\"\n";
+    ps += L"} finally {\n";
+    // Always updates version-scoped attempt counter or completion marker, even on unexpected exceptions
+    ps += L"    try {\n";
+    ps += L"        if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }\n";
+    ps += L"        $prevVer = (Get-ItemProperty -Path $regPath -Name 'PostLogonAttemptVer' -ErrorAction SilentlyContinue).PostLogonAttemptVer\n";
+    ps += L"        $attempts = 0\n";
+    ps += L"        if ($prevVer -eq $targetVer) {\n";
+    ps += L"            $rawAtt = (Get-ItemProperty -Path $regPath -Name 'PostLogonAttempts' -ErrorAction SilentlyContinue).PostLogonAttempts\n";
+    ps += L"            if ($rawAtt) { $attempts = [int]$rawAtt }\n";
     ps += L"        }\n";
+    ps += L"        $attempts++\n";
+    ps += L"        if ($failed -eq 0 -or $attempts -ge 3) {\n";
+    ps += L"            Set-ItemProperty -Path $regPath -Name 'PostLogonVersion' -Value $targetVer -Type String\n";
+    ps += L"            Remove-ItemProperty -Path $regPath -Name 'PostLogonAttempts' -ErrorAction SilentlyContinue\n";
+    ps += L"            Remove-ItemProperty -Path $regPath -Name 'PostLogonAttemptVer' -ErrorAction SilentlyContinue\n";
+    ps += L"            Write-Log \"Finished post-logon UWP app repair (attempt=$attempts, registered=$registered, inUse=$skippedInUse, failed=$failed).\"\n";
+    ps += L"        } else {\n";
+    ps += L"            Set-ItemProperty -Path $regPath -Name 'PostLogonAttemptVer' -Value $targetVer -Type String\n";
+    ps += L"            Set-ItemProperty -Path $regPath -Name 'PostLogonAttempts' -Value $attempts -Type DWord\n";
+    ps += L"            Write-Log \"Post-logon UWP repair had $failed failure(s) (attempt=$attempts/3, registered=$registered, inUse=$skippedInUse); will retry at next logon.\"\n";
+    ps += L"        }\n";
+    ps += L"    } catch {\n";
+    ps += L"        Write-Log \"FAIL updating post-logon state: $($_.Exception.Message)\"\n";
     ps += L"    }\n";
-    ps += L"}\n\n";
-
-    // Only write PostLogonVersion completion marker when there are zero failures (or after 3 retry logons)
-    ps += L"if (-not (Test-Path $regPath)) { New-Item -Path $regPath -Force | Out-Null }\n";
-    ps += L"$attempts = (Get-ItemProperty -Path $regPath -Name 'PostLogonAttempts' -ErrorAction SilentlyContinue).PostLogonAttempts\n";
-    ps += L"if (-not $attempts) { $attempts = 0 }\n";
-    ps += L"$attempts = [int]$attempts + 1\n";
-    ps += L"if ($failed -eq 0 -or $attempts -ge 3) {\n";
-    ps += L"    Set-ItemProperty -Path $regPath -Name 'PostLogonVersion' -Value $targetVer -Type String\n";
-    ps += L"    Remove-ItemProperty -Path $regPath -Name 'PostLogonAttempts' -ErrorAction SilentlyContinue\n";
-    ps += L"    Write-Log \"Finished post-logon UWP app repair (attempt=$attempts, registered=$registered, inUse=$skippedInUse, failed=$failed).\"\n";
-    ps += L"} else {\n";
-    ps += L"    Set-ItemProperty -Path $regPath -Name 'PostLogonAttempts' -Value $attempts -Type DWord\n";
-    ps += L"    Write-Log \"Post-logon UWP repair had $failed failure(s) (attempt=$attempts/3, registered=$registered, inUse=$skippedInUse); will retry at next logon.\"\n";
     ps += L"}\n";
     return ps;
 }

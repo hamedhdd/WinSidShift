@@ -3,6 +3,15 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2] - 2026-12-14
+
+### Fixed
+- **Exclude-Only `/RESETAPPS=` Data-Wipe Bug (Medium)**: `PostLogonAppsMutator` now enables `Reset-AppxPackage` (`$doReset = $true`) **only** when `/RESETALLAPPS` is passed or `/RESETAPPS=` contains at least one include pattern — an exclude-only filter like `/RESETAPPS=-*Xbox*` no longer resets all other apps' local data.
+- **Post-Logon `try / catch / finally` & Empty `InstallLocation` Guard (Low)**: Wrapped the entire main body of `postlogon.ps1` in `try { ... } catch { ... } finally { ... }` so unexpected errors always advance the retry counter/marker, and skipped packages with empty/null `InstallLocation`.
+- **Crash-Safe `WSearch` Restoration (Low)**: `ScopedSearchServicePause` now persists `WSearch`'s original start type in `HKLM\SOFTWARE\WinSidShift\SavedWSearchStartType` before disabling it (never overwriting a prior saved value), and `RegistrySidMutator::RestoreSearchServiceIfSaved` restores and deletes it on normal exit, resume/revert, and `/RMTNOW`.
+- **Version-Scoped Post-Logon Retry Counter (Nit)**: Added `PostLogonAttemptVer` alongside `PostLogonAttempts` so failed attempts from a prior run reset cleanly when a new `/REPEAT` or `/REVERT` version starts.
+- **Defensive `UserSecurityId.Sid` Extraction (Nit)**: Confirmed via Windows PowerShell 5.1 reflection that `AppxUserSecurityId.Sid` is a public field on Windows 11, and added string-type fallback in `postlogon.ps1`.
+
 ## [0.5.1] - 2026-12-14
 
 ### Fixed

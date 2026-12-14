@@ -625,9 +625,21 @@ void TestPostLogonAppsScriptBuilder() {
     EXPECT_TRUE(defaultScript.find(L"$newMachineSid = 'S-1-5-21-444444444-555555555-666666666'") != std::wstring::npos);
     EXPECT_TRUE(defaultScript.find(L"$doReset = $false") != std::wstring::npos);
     EXPECT_TRUE(defaultScript.find(L"$pkg.IsFramework") != std::wstring::npos);
-    EXPECT_TRUE(defaultScript.find(L"PostLogonAttempts") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"IsNullOrWhiteSpace($pkg.InstallLocation)") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"} finally {") != std::wstring::npos);
+    EXPECT_TRUE(defaultScript.find(L"PostLogonAttemptVer") != std::wstring::npos);
 
-    // 2. Explicit /RESETAPPS= enables $doReset = $true even without /RESETALLAPPS
+    // 2. Exclude-only /RESETAPPS=-*Xbox* MUST keep $doReset = $false (never wipe every other app!)
+    const std::wstring excludeOnlyScript = PostLogonAppsMutator::BuildPostLogonScript(
+        L"2026-12-14T09:22:14Z",
+        L"S-1-5-21-111111111-222222222-333333333",
+        L"S-1-5-21-444444444-555555555-666666666",
+        false,
+        L"-*Xbox*;-*Teams*");
+    EXPECT_TRUE(excludeOnlyScript.find(L"$doReset = $false") != std::wstring::npos);
+    EXPECT_TRUE(excludeOnlyScript.find(L"'*Xbox*'") != std::wstring::npos);
+
+    // 3. Explicit /RESETAPPS= with at least one include token enables $doReset = $true
     const std::wstring filteredScript = PostLogonAppsMutator::BuildPostLogonScript(
         L"2026-12-14T09:22:14Z",
         L"S-1-5-21-111111111-222222222-333333333",

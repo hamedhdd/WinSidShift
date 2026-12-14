@@ -26,6 +26,10 @@ public:
         MutationContext& ctx,
         bool isProtectedStateSubtreeCheck = true);
 
+    // Restores WSearch's original start type from HKLM\SOFTWARE\WinSidShift\SavedWSearchStartType
+    // if a previous run crashed while WSearch was temporarily disabled, then deletes the value.
+    static void RestoreSearchServiceIfSaved(ILogger& logger);
+
 private:
     static void ProcessKeyHandle(
         HKEY key,

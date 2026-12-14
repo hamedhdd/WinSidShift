@@ -129,6 +129,7 @@ ExitCode Orchestrator::Run(const Config& config, const std::wstring& executableP
 
     if (config.mode == ActionMode::RemoveTracesNow) {
         logger_.Info(L"Removing WinSidShift state traces (HKLM\\Software\\WinSidShift) and post-logon task...");
+        RegistrySidMutator::RestoreSearchServiceIfSaved(logger_);
         PostLogonAppsMutator::Cleanup(logger_);
         if (!stateStore_.Clear()) {
             logger_.Error(L"Failed to clear WinSidShift state store.");
@@ -333,6 +334,7 @@ ExitCode Orchestrator::RunServiceWorker() {
     stateStore_.Save(state);
 
     logonBanner_.Restore(state, logger_);
+    RegistrySidMutator::RestoreSearchServiceIfSaved(logger_);
 
     if (rc == ExitCode::Ok && stats.errorsEncountered == 0 && config.removeTracesAfter) {
         stateStore_.Clear();

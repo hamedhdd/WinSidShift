@@ -392,8 +392,50 @@ bool FileExists(const std::wstring& path) {
     return attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
 
-// RAII guard that temporarily disables and stops Windows Search (WSearch) during the
-// registry walk so service triggers cannot restart it mid-walk and re-lock Search keys.
+constexpr const wchar_t* kWinSidShiftStatePath = L"SOFTWARE\\WinSidShift";
+constexpr const wchar_t* kSavedWSearchStartVal = L"SavedWSearchStartType";
+
+std::optional<DWORD> ReadSavedWSearchStartType() {
+    HKEY raw = nullptr;
+    if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kWinSidShiftStatePath, 0, KEY_READ | KEY_WOW64_64KEY, &raw) != ERROR_SUCCESS) {
+        return std::nullopt;
+    }
+    UniqueRegKey guard(raw);
+    DWORD val = 0;
+    DWORD type = 0;
+    DWORD size = sizeof(DWORD);
+    if (::RegQueryValueExW(guard.get(), kSavedWSearchStartVal, nullptr, &type,
+                           reinterpret_cast<LPBYTE>(&val), &size) == ERROR_SUCCESS &&
+        type == REG_DWORD) {
+        return val;
+    }
+    return std::nullopt;
+}
+
+void SaveWSearchStartTypeIfNotSaved(DWORD startType) {
+    // Never overwrite an existing saved start type from an earlier crashed run
+    if (ReadSavedWSearchStartType().has_value()) {
+        return;
+    }
+    HKEY raw = nullptr;
+    if (::RegCreateKeyExW(HKEY_LOCAL_MACHINE, kWinSidShiftStatePath, 0, nullptr, REG_OPTION_NON_VOLATILE,
+                          KEY_WRITE | KEY_WOW64_64KEY, nullptr, &raw, nullptr) == ERROR_SUCCESS) {
+        UniqueRegKey guard(raw);
+        ::RegSetValueExW(guard.get(), kSavedWSearchStartVal, 0, REG_DWORD,
+                         reinterpret_cast<const BYTE*>(&startType), sizeof(DWORD));
+    }
+}
+
+void DeleteSavedWSearchStartType() {
+    HKEY raw = nullptr;
+    if (::RegOpenKeyExW(HKEY_LOCAL_MACHINE, kWinSidShiftStatePath, 0, KEY_WRITE | KEY_WOW64_64KEY, &raw) == ERROR_SUCCESS) {
+        UniqueRegKey guard(raw);
+        ::RegDeleteValueW(guard.get(), kSavedWSearchStartVal);
+    }
+}
+
+// RAII guard that persists WSearch's original start type to HKLM\SOFTWARE\WinSidShift before
+// temporarily disabling & stopping it, ensuring crash recovery via RestoreSearchServiceIfSaved().
 class ScopedSearchServicePause {
 public:
     explicit ScopedSearchServicePause(ILogger& logger) : logger_(logger) {
@@ -408,7 +450,7 @@ public:
             return;
         }
 
-        // Save original start type and temporarily set SERVICE_DISABLED to block trigger-restart
+        // Persist original start type before setting SERVICE_DISABLED to block trigger-restart
         DWORD needed = 0;
         ::QueryServiceConfigW(svc.get(), nullptr, 0, &needed);
         if (needed > 0) {
@@ -416,7 +458,7 @@ public:
             auto* cfg = reinterpret_cast<LPQUERY_SERVICE_CONFIGW>(buf.data());
             if (::QueryServiceConfigW(svc.get(), cfg, needed, &needed) &&
                 cfg->dwStartType != SERVICE_DISABLED) {
-                origStartType_ = cfg->dwStartType;
+                SaveWSearchStartTypeIfNotSaved(cfg->dwStartType);
                 if (::ChangeServiceConfigW(svc.get(), SERVICE_NO_CHANGE, SERVICE_DISABLED,
                                            SERVICE_NO_CHANGE, nullptr, nullptr, nullptr,
                                            nullptr, nullptr, nullptr, nullptr)) {
@@ -446,18 +488,8 @@ public:
     }
 
     ~ScopedSearchServicePause() {
-        if (!disabledTemporarily_) {
-            return;
-        }
-        UniqueScHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
-        if (!scm) {
-            return;
-        }
-        UniqueScHandle svc(::OpenServiceW(scm.get(), L"WSearch", SERVICE_CHANGE_CONFIG));
-        if (svc) {
-            ::ChangeServiceConfigW(svc.get(), SERVICE_NO_CHANGE, origStartType_,
-                                   SERVICE_NO_CHANGE, nullptr, nullptr, nullptr,
-                                   nullptr, nullptr, nullptr, nullptr);
+        if (disabledTemporarily_ || ReadSavedWSearchStartType().has_value()) {
+            RegistrySidMutator::RestoreSearchServiceIfSaved(logger_);
         }
     }
 
@@ -466,7 +498,6 @@ public:
 
 private:
     ILogger& logger_;
-    DWORD origStartType_ = SERVICE_AUTO_START;
     bool disabledTemporarily_ = false;
 };
 
@@ -474,6 +505,32 @@ private:
 
 bool RegistrySidMutator::ShouldRun(const MutationContext& ctx) const {
     return !ctx.config.noSidChange;
+}
+
+void RegistrySidMutator::RestoreSearchServiceIfSaved(ILogger& logger) {
+    const auto savedType = ReadSavedWSearchStartType();
+    if (!savedType.has_value()) {
+        return;
+    }
+
+    UniqueScHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT));
+    if (!scm) {
+        logger.Warn(L"Could not open SCM to restore WSearch start type.");
+        return;
+    }
+    UniqueScHandle svc(::OpenServiceW(scm.get(), L"WSearch", SERVICE_CHANGE_CONFIG));
+    if (!svc) {
+        DeleteSavedWSearchStartType();
+        return;
+    }
+    if (::ChangeServiceConfigW(svc.get(), SERVICE_NO_CHANGE, *savedType,
+                               SERVICE_NO_CHANGE, nullptr, nullptr, nullptr,
+                               nullptr, nullptr, nullptr, nullptr)) {
+        logger.Info(L"Restored Windows Search (WSearch) start type to " + std::to_wstring(*savedType) + L".");
+        DeleteSavedWSearchStartType();
+    } else {
+        logger.Warn(L"Failed to restore WSearch start type (error " + std::to_wstring(::GetLastError()) + L").");
+    }
 }
 
 void RegistrySidMutator::ProcessKeyHandle(
