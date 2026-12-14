@@ -9,6 +9,7 @@
 #include "engine/RegistrySidMutator.hpp"
 #include "engine/SecurityDescriptorRewriter.hpp"
 #include "engine/StateStore.hpp"
+#include "preflight/PreFlightChecks.hpp"
 #include "service/LogonBanner.hpp"
 
 #include <windows.h>
@@ -38,6 +39,14 @@ void Check(bool cond, const wchar_t* expr, int line) {
 class MockServiceHost final : public winsidshift::IServiceHost {
 public:
     bool IsRunningAsSystem() const override { return true; }
+    bool EnableWorkerPrivileges(std::vector<std::wstring>& missingPrivs) const override {
+        if (!allowWorkerPrivileges) {
+            missingPrivs = simulatedMissingPrivs;
+            return false;
+        }
+        missingPrivs.clear();
+        return true;
+    }
     winsidshift::ExitCode InstallAndLaunchWorker(
         const std::wstring& exePath,
         const std::wstring& workerArgs,
@@ -60,6 +69,8 @@ public:
         return true;
     }
 
+    bool allowWorkerPrivileges = true;
+    std::vector<std::wstring> simulatedMissingPrivs;
     bool installCalled = false;
     bool uninstallCalled = false;
     bool logoffCalled = false;
@@ -560,7 +571,91 @@ void TestStateStoreAndOrchestratorHandoff() {
     auto afterErr = store.Load();
     EXPECT_TRUE(afterErr.has_value() && afterErr->status == L"CompletedWithErrors");
 
+    // Test worker privilege enforcement: if LocalSystem lacks a required privilege,
+    // abort cleanly BEFORE logging off users or running any mutators, and restore banner/uninstall service.
+    auto privState = store.Load();
+    privState->hasPendingConfig = true;
+    privState->pendingConfig.mode = ActionMode::Normal;
+    EXPECT_TRUE(store.Save(*privState));
+
+    MockServiceHost blockedHost;
+    blockedHost.allowWorkerPrivileges = false;
+    blockedHost.simulatedMissingPrivs = { SE_SECURITY_NAME };
+    MockLogonBanner blockedBanner;
+    Orchestrator blockedOrch(logger, store, blockedHost, blockedBanner, false);
+    auto blockedSpy = std::make_unique<SpyMutator>(0);
+    SpyMutator* blockedSpyPtr = blockedSpy.get();
+    blockedOrch.RegisterMutator(std::move(blockedSpy));
+
+    const ExitCode blockedRc = blockedOrch.RunServiceWorker();
+    EXPECT_TRUE(blockedRc == ExitCode::NotAdministrator);
+    EXPECT_TRUE(!blockedSpyPtr->ran);
+    EXPECT_TRUE(!blockedHost.logoffCalled);
+    EXPECT_TRUE(!blockedHost.powerCalled);
+    EXPECT_TRUE(blockedHost.uninstallCalled);
+    EXPECT_TRUE(blockedBanner.restoreCalls == 1);
+    auto afterBlocked = store.Load();
+    EXPECT_TRUE(afterBlocked.has_value() && afterBlocked->status == L"Failed" && !afterBlocked->hasPendingConfig);
+
     ::RegDeleteTreeW(HKEY_CURRENT_USER, stateKey.c_str());
+}
+
+void TestPrivilegeCheckPolicy() {
+    using namespace winsidshift;
+
+    // 1. Non-elevated live run must fail with ExitCode::NotAdministrator
+    {
+        PrivilegeEvaluationInput in;
+        in.isElevated = false;
+        in.canCreateService = false;
+        in.isDryRun = false;
+        const auto r = PrivilegeCheck::EvaluatePolicy(in);
+        EXPECT_TRUE(!r.passed && r.exitCode == ExitCode::NotAdministrator);
+    }
+
+    // 2. Non-elevated /DRYRUN passes with warning
+    {
+        PrivilegeEvaluationInput in;
+        in.isElevated = false;
+        in.canCreateService = false;
+        in.isDryRun = true;
+        const auto r = PrivilegeCheck::EvaluatePolicy(in);
+        EXPECT_TRUE(r.passed && r.isWarningOnly);
+    }
+
+    // 3. Elevated live run without SCM access must fail
+    {
+        PrivilegeEvaluationInput in;
+        in.isElevated = true;
+        in.canCreateService = false;
+        in.isDryRun = false;
+        const auto r = PrivilegeCheck::EvaluatePolicy(in);
+        EXPECT_TRUE(!r.passed && r.exitCode == ExitCode::NotAdministrator);
+    }
+
+    // 4. Elevated local admin with SCM access whose Domain GPO stripped SeSecurityPrivilege:
+    //    must PASS with a warning (LocalSystem worker enforces all 5 privileges before mutating).
+    {
+        PrivilegeEvaluationInput in;
+        in.isElevated = true;
+        in.canCreateService = true;
+        in.isDryRun = false;
+        in.missingWorkerPrivs = { SE_SECURITY_NAME };
+        const auto r = PrivilegeCheck::EvaluatePolicy(in);
+        EXPECT_TRUE(r.passed && r.isWarningOnly);
+        EXPECT_TRUE(r.message.find(L"SeSecurityPrivilege") != std::wstring::npos);
+        EXPECT_TRUE(r.message.find(L"NT AUTHORITY\\SYSTEM") != std::wstring::npos);
+    }
+
+    // 5. Elevated with SCM access and all privileges passes cleanly without warning
+    {
+        PrivilegeEvaluationInput in;
+        in.isElevated = true;
+        in.canCreateService = true;
+        in.isDryRun = false;
+        const auto r = PrivilegeCheck::EvaluatePolicy(in);
+        EXPECT_TRUE(r.passed && !r.isWarningOnly);
+    }
 }
 
 void TestLogonBannerCrashSafety() {
@@ -753,6 +848,7 @@ int wmain() {
     TestIsolatedRegistryMutator();
     TestNtfsHelpersAndIsolatedTree();
     TestStateStoreAndOrchestratorHandoff();
+    TestPrivilegeCheckPolicy();
     TestLogonBannerCrashSafety();
     TestLogPathSecurity();
     TestGenerateGuidString();

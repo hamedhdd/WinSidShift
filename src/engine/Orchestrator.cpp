@@ -278,13 +278,30 @@ ExitCode Orchestrator::Run(const Config& config, const std::wstring& executableP
 ExitCode Orchestrator::RunServiceWorker() {
     logger_.Info(L"WinSidShift service worker started as LocalSystem.");
 
-    PrivilegeCheck::EnablePrivilege(SE_BACKUP_NAME);
-    PrivilegeCheck::EnablePrivilege(SE_RESTORE_NAME);
-    PrivilegeCheck::EnablePrivilege(SE_SECURITY_NAME);
-    PrivilegeCheck::EnablePrivilege(SE_TAKE_OWNERSHIP_NAME);
-    PrivilegeCheck::EnablePrivilege(SE_SHUTDOWN_NAME);
-
     auto stateOpt = stateStore_.Load();
+
+    std::vector<std::wstring> missingPrivs;
+    if (!serviceHost_.EnableWorkerPrivileges(missingPrivs)) {
+        std::wstring joined;
+        for (std::size_t i = 0; i < missingPrivs.size(); ++i) {
+            if (i > 0) {
+                joined += L", ";
+            }
+            joined += missingPrivs[i];
+        }
+        logger_.Error(L"LocalSystem worker is missing required privilege(s): " +
+                      (joined.empty() ? L"(unknown)" : joined) +
+                      L". Aborting before modifying the system.");
+        if (stateOpt.has_value()) {
+            stateOpt->status = L"Failed";
+            stateOpt->hasPendingConfig = false;
+            stateStore_.Save(*stateOpt);
+        }
+        logonBanner_.Restore(stateOpt, logger_);
+        serviceHost_.UninstallService(logger_);
+        return ExitCode::NotAdministrator;
+    }
+
     if (!stateOpt.has_value() || !stateOpt->hasPendingConfig) {
         logger_.Error(L"Service worker could not load structured pending configuration from state store.");
         logonBanner_.Restore(stateOpt, logger_);

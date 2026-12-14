@@ -119,6 +119,7 @@ class IServiceHost {
 public:
     virtual ~IServiceHost() = default;
     virtual bool IsRunningAsSystem() const = 0;
+    virtual bool EnableWorkerPrivileges(std::vector<std::wstring>& missingPrivs) const = 0;
     virtual ExitCode InstallAndLaunchWorker(const std::wstring& exePath, const std::wstring& workerArgs, ILogger& logger) = 0;
     virtual bool UninstallService(ILogger& logger) = 0;
     virtual void LogoffInteractiveUsers(ILogger& logger) = 0;

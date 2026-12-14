@@ -3,6 +3,13 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.10] - 2026-12-14
+
+### Fixed
+- **Active Directory GPO `SeSecurityPrivilege` Compatibility**: Interactive `PrivilegeCheck` now strictly requires Administrator elevation and Service Control Manager (`SC_MANAGER_CREATE_SERVICE`) access, while logging missing worker-only privileges (such as `SeSecurityPrivilege`, frequently removed from `BUILTIN\Administrators` by Domain GPO *Manage auditing and security log*) as a warning instead of blocking execution.
+- **Strict `LocalSystem` Worker Privilege Enforcement**: `Orchestrator::RunServiceWorker` now verifies that `NT AUTHORITY\SYSTEM` successfully enabled all five required privileges (`SeBackupPrivilege`, `SeRestorePrivilege`, `SeSecurityPrivilege`, `SeTakeOwnershipPrivilege`, `SeShutdownPrivilege`) via `IServiceHost::EnableWorkerPrivileges` **before** logging off users or running any mutators; if any privilege fails, it restores the logon banner, marks state `Failed`, uninstalls the temporary service, and aborts cleanly with `ExitCode::NotAdministrator`.
+- Added unit tests (`TestPrivilegeCheckPolicy` and worker-privilege abort coverage in `TestStateStoreAndOrchestratorHandoff`).
+
 ## [0.5.9] - 2026-12-14
 
 ### Fixed

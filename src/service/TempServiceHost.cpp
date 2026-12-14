@@ -95,6 +95,10 @@ bool TempServiceHost::IsRunningAsSystem() const {
     return ::IsWellKnownSid(user->User.Sid, WinLocalSystemSid) != FALSE;
 }
 
+bool TempServiceHost::EnableWorkerPrivileges(std::vector<std::wstring>& missingPrivs) const {
+    return PrivilegeCheck::EnableAllWorkerPrivileges(&missingPrivs);
+}
+
 ExitCode TempServiceHost::InstallAndLaunchWorker(
     const std::wstring& exePath,
     const std::wstring& workerArgs,

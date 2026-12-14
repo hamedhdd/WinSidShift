@@ -7,12 +7,22 @@
 
 namespace winsidshift {
 
+struct PrivilegeEvaluationInput {
+    bool isElevated = false;
+    bool canCreateService = false;
+    bool isDryRun = false;
+    std::vector<std::wstring> missingWorkerPrivs;
+};
+
 class PrivilegeCheck final : public IPreFlightCheck {
 public:
     std::wstring Name() const override { return L"Privilege & Elevation Check"; }
     PreFlightResult Evaluate(const Config& config, ILogger& logger) override;
 
     static bool EnablePrivilege(const wchar_t* privilegeName);
+    static bool EnableAllWorkerPrivileges(std::vector<std::wstring>* missingOut = nullptr);
+    static bool HasServiceCreationAccess();
+    static PreFlightResult EvaluatePolicy(const PrivilegeEvaluationInput& input);
 };
 
 class ArchitectureCheck final : public IPreFlightCheck {

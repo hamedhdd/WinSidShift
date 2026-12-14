@@ -75,12 +75,42 @@ bool PrivilegeCheck::EnablePrivilege(const wchar_t* privilegeName) {
     return ::GetLastError() == ERROR_SUCCESS;
 }
 
-PreFlightResult PrivilegeCheck::Evaluate(const Config& config, ILogger& /*logger*/) {
-    PreFlightResult res;
-    res.checkName = Name();
+bool PrivilegeCheck::EnableAllWorkerPrivileges(std::vector<std::wstring>* missingOut) {
+    static constexpr const wchar_t* kWorkerPrivs[] = {
+        SE_BACKUP_NAME,
+        SE_RESTORE_NAME,
+        SE_SECURITY_NAME,
+        SE_TAKE_OWNERSHIP_NAME,
+        SE_SHUTDOWN_NAME
+    };
 
-    if (!IsElevatedProcess()) {
-        if (config.dryRun) {
+    if (missingOut != nullptr) {
+        missingOut->clear();
+    }
+
+    bool allEnabled = true;
+    for (const wchar_t* priv : kWorkerPrivs) {
+        if (!EnablePrivilege(priv)) {
+            allEnabled = false;
+            if (missingOut != nullptr) {
+                missingOut->emplace_back(priv);
+            }
+        }
+    }
+    return allEnabled;
+}
+
+bool PrivilegeCheck::HasServiceCreationAccess() {
+    UniqueScHandle scm(::OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CREATE_SERVICE | SC_MANAGER_CONNECT));
+    return scm != nullptr;
+}
+
+PreFlightResult PrivilegeCheck::EvaluatePolicy(const PrivilegeEvaluationInput& input) {
+    PreFlightResult res;
+    res.checkName = L"Privilege & Elevation Check";
+
+    if (!input.isElevated) {
+        if (input.isDryRun) {
             res.passed = true;
             res.isWarningOnly = true;
             res.message = L"Not running as Administrator (continuing in /DRYRUN with limited read access).";
@@ -92,30 +122,47 @@ PreFlightResult PrivilegeCheck::Evaluate(const Config& config, ILogger& /*logger
         return res;
     }
 
-    static constexpr const wchar_t* kRequiredPrivs[] = {
-        SE_BACKUP_NAME,
-        SE_RESTORE_NAME,
-        SE_SECURITY_NAME,
-        SE_TAKE_OWNERSHIP_NAME,
-        SE_SHUTDOWN_NAME
-    };
-
-    for (const wchar_t* priv : kRequiredPrivs) {
-        if (!EnablePrivilege(priv)) {
-            if (config.dryRun) {
-                res.isWarningOnly = true;
-                res.message = std::wstring(L"Could not enable privilege in /DRYRUN: ") + priv;
-                return res;
-            }
-            res.passed = false;
-            res.exitCode = ExitCode::NotAdministrator;
-            res.message = std::wstring(L"Missing required privilege: ") + priv;
-            return res;
-        }
+    if (!input.isDryRun && !input.canCreateService) {
+        res.passed = false;
+        res.exitCode = ExitCode::NotAdministrator;
+        res.message = L"Elevated process lacks Service Control Manager access (SC_MANAGER_CREATE_SERVICE) required to launch the LocalSystem worker.";
+        return res;
     }
 
-    res.message = L"Elevated with required backup/restore/security privileges.";
+    if (!input.missingWorkerPrivs.empty()) {
+        std::wstring joined;
+        for (std::size_t i = 0; i < input.missingWorkerPrivs.size(); ++i) {
+            if (i > 0) {
+                joined += L", ";
+            }
+            joined += input.missingWorkerPrivs[i];
+        }
+        res.passed = true;
+        res.isWarningOnly = true;
+        if (input.isDryRun) {
+            res.message = L"Could not enable privilege(s) in /DRYRUN: " + joined +
+                          L" (some restricted hives/SACLs may be unreadable).";
+        } else {
+            res.message = L"Caller token lacks worker privilege(s): " + joined +
+                          L" (commonly restricted on BUILTIN\\Administrators by Domain GPO). "
+                          L"Continuing because mutations run under NT AUTHORITY\\SYSTEM, which strictly enforces all required privileges before modifying the system.";
+        }
+        return res;
+    }
+
+    res.message = L"Elevated with SCM access and required backup/restore/security privileges.";
     return res;
+}
+
+PreFlightResult PrivilegeCheck::Evaluate(const Config& config, ILogger& /*logger*/) {
+    PrivilegeEvaluationInput input;
+    input.isDryRun = config.dryRun;
+    input.isElevated = IsElevatedProcess();
+    if (input.isElevated) {
+        input.canCreateService = config.dryRun ? true : HasServiceCreationAccess();
+        EnableAllWorkerPrivileges(&input.missingWorkerPrivs);
+    }
+    return EvaluatePolicy(input);
 }
 
 PreFlightResult ArchitectureCheck::Evaluate(const Config& /*config*/, ILogger& /*logger*/) {

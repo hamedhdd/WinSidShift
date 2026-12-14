@@ -13,6 +13,7 @@ public:
     static constexpr const wchar_t* kDisplayName = L"WinSidShift Temporary SID Change Service";
 
     bool IsRunningAsSystem() const override;
+    bool EnableWorkerPrivileges(std::vector<std::wstring>& missingPrivs) const override;
     ExitCode InstallAndLaunchWorker(const std::wstring& exePath, const std::wstring& workerArgs, ILogger& logger) override;
     bool UninstallService(ILogger& logger) override;
     void LogoffInteractiveUsers(ILogger& logger) override;

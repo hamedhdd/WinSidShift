@@ -10,7 +10,7 @@ A standalone native C++20 (Win32) Windows Machine SID and post-clone identity ch
 
 - **Pre-Flight Safety Checks** (modular `IPreFlightCheck` pipeline):
   - Native x64 architecture check (blocks WOW64)
-  - Administrator elevation & privilege activation (`SeBackupPrivilege`, `SeRestorePrivilege`, `SeSecurityPrivilege`, `SeTakeOwnershipPrivilege`, `SeShutdownPrivilege`)
+  - Administrator elevation & Service Control Manager (`SC_MANAGER_CREATE_SERVICE`) verification (logs missing caller-only privileges such as GPO-restricted `SeSecurityPrivilege` as a warning interactively, then strictly enforces all five privileges `SeBackupPrivilege`, `SeRestorePrivilege`, `SeSecurityPrivilege`, `SeTakeOwnershipPrivilege`, `SeShutdownPrivilege` inside the `NT AUTHORITY\SYSTEM` service worker before logging off users or mutating anything)
   - Domain Controller detection (refuses to run on Primary/Backup DCs)
   - WMI BitLocker volume check (`Win32_EncryptableVolume` — refuses live mutation if encrypted)
   - Pending reboot detection (CBS `RebootPending`, Windows Update `RebootRequired`)
