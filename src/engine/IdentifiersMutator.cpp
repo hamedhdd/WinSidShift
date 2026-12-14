@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <cwctype>
+#include <set>
 #include <vector>
 
 namespace winsidshift {
@@ -226,6 +227,33 @@ bool KeyExists(HKEY root, const wchar_t* subKey) {
         return true;
     }
     return false;
+}
+
+std::vector<std::wstring> EnumerateSubKeyNames(HKEY root, const wchar_t* subKey) {
+    std::vector<std::wstring> names;
+    HKEY raw = nullptr;
+    if (::RegOpenKeyExW(root, subKey, 0, KEY_READ | KEY_WOW64_64KEY, &raw) != ERROR_SUCCESS) {
+        return names;
+    }
+    UniqueRegKey guard(raw);
+
+    DWORD subCount = 0;
+    DWORD maxLen = 0;
+    if (::RegQueryInfoKeyW(guard.get(), nullptr, nullptr, nullptr, &subCount, &maxLen,
+                           nullptr, nullptr, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS ||
+        subCount == 0) {
+        return names;
+    }
+
+    names.reserve(subCount);
+    std::vector<wchar_t> buf(static_cast<std::size_t>(maxLen) + 2, L'\0');
+    for (DWORD i = 0; i < subCount; ++i) {
+        DWORD len = static_cast<DWORD>(buf.size());
+        if (::RegEnumKeyExW(guard.get(), i, buf.data(), &len, nullptr, nullptr, nullptr, nullptr) == ERROR_SUCCESS) {
+            names.emplace_back(buf.data(), len);
+        }
+    }
+    return names;
 }
 
 bool MsdtcServiceExists() {
@@ -511,11 +539,44 @@ std::wstring IdentifiersMutator::GenerateGuidString(bool withBraces) {
     return result;
 }
 
+bool IdentifiersMutator::DidMsdtcCidsChange(
+    const std::vector<std::wstring>& beforeCids,
+    const std::vector<std::wstring>& afterCids) {
+    if (afterCids.empty()) {
+        return false;
+    }
+
+    auto toLower = [](std::wstring s) {
+        std::transform(s.begin(), s.end(), s.begin(), [](wchar_t c) {
+            return static_cast<wchar_t>(std::towlower(c));
+        });
+        return s;
+    };
+
+    std::set<std::wstring> oldSet;
+    for (const auto& id : beforeCids) {
+        oldSet.insert(toLower(id));
+    }
+
+    for (const auto& id : afterCids) {
+        if (oldSet.count(toLower(id)) > 0) {
+            return false; // An old template CID survived!
+        }
+    }
+    return true;
+}
+
 ExitCode IdentifiersMutator::ExecuteMsdtcBootReset(ILogger& logger) {
     const DWORD attempt = IncrementMsdtcAttemptCounter();
     const std::wstring msdtcExe = GetSystem32Dir() + L"msdtc.exe";
     logger.Info(L"Starting boot-time MSDTC CID reset (attempt " + std::to_wstring(attempt) +
                 L"/" + std::to_wstring(kMaxMsdtcAttempts) + L") via " + msdtcExe + L"...");
+
+    // Snapshot existing CID and CID.Local subkey GUIDs BEFORE running -uninstall
+    const auto beforeCids = EnumerateSubKeyNames(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CID");
+    const auto beforeLocalCids = EnumerateSubKeyNames(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CID.Local");
+    logger.Info(L"Pre-reset MSDTC CIDs: CID=" + std::to_wstring(beforeCids.size()) +
+                L", CID.Local=" + std::to_wstring(beforeLocalCids.size()));
 
     DWORD uninstallExit = 0;
     DWORD installExit = 0;
@@ -534,18 +595,24 @@ ExitCode IdentifiersMutator::ExecuteMsdtcBootReset(ILogger& logger) {
         logger.Info(L"msdtc -install exited with code " + std::to_wstring(installExit) + L".");
     }
 
-    // Verify MSDTC installation via service and CID registry presence (msdtc.exe exit codes can
-    // vary across Windows builds even when installation succeeds; log non-zero codes clearly).
+    // Compare before-and-after CID subkeys to directly prove MSDTC regenerated new GUIDs
     const bool svcPresent = MsdtcServiceExists();
-    const bool cidPresent = KeyExists(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CID");
-    const bool succeeded = installLaunched && svcPresent && cidPresent;
+    const auto afterCids = EnumerateSubKeyNames(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CID");
+    const auto afterLocalCids = EnumerateSubKeyNames(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\CID.Local");
+    const bool cidsChanged = DidMsdtcCidsChange(beforeCids, afterCids);
+    const bool localChanged = beforeLocalCids.empty() ? true : DidMsdtcCidsChange(beforeLocalCids, afterLocalCids);
+    const bool succeeded = installLaunched && svcPresent && cidsChanged && localChanged;
 
     if (succeeded) {
         if (installExit != 0) {
             logger.Warn(L"msdtc -install returned exit code " + std::to_wstring(installExit) +
-                        L", but MSDTC service and HKLM\\SOFTWARE\\Classes\\CID are both present; treating reset as succeeded.");
+                        L", but MSDTC service is present and all CIDs regenerated (CID=" +
+                        std::to_wstring(afterCids.size()) + L", CID.Local=" +
+                        std::to_wstring(afterLocalCids.size()) + L"); treating reset as succeeded.");
         } else {
-            logger.Info(L"MSDTC reinstall verified (exit=0, service=present, CID=present). Cleaning up boot task and staged binary.");
+            logger.Info(L"MSDTC CID regeneration verified (exit=0, service=present, new CIDs=" +
+                        std::to_wstring(afterCids.size()) + L", new CID.Local=" +
+                        std::to_wstring(afterLocalCids.size()) + L"). Cleaning up boot task and staged binary.");
         }
         std::uint64_t cleanupErrors = 0;
         RemoveMsdtcBootTaskIfPresent(false, logger, cleanupErrors);
@@ -554,10 +621,13 @@ ExitCode IdentifiersMutator::ExecuteMsdtcBootReset(ILogger& logger) {
         return cleanupErrors == 0 ? ExitCode::Ok : ExitCode::GeneralError;
     }
 
-    logger.Error(L"MSDTC reinstall check failed (launched=" + std::wstring(installLaunched ? L"true" : L"false") +
-                 L", exit=" + std::to_wstring(installExit) +
+    logger.Error(L"MSDTC CID reset verification failed (launched=" + std::wstring(installLaunched ? L"true" : L"false") +
+                 L", uninstallExit=" + std::to_wstring(uninstallExit) +
+                 L", installExit=" + std::to_wstring(installExit) +
                  L", service=" + std::wstring(svcPresent ? L"present" : L"missing") +
-                 L", CID=" + std::wstring(cidPresent ? L"present" : L"missing") + L").");
+                 L", afterCIDs=" + std::to_wstring(afterCids.size()) +
+                 L", cidsChanged=" + std::wstring(cidsChanged ? L"true" : L"false") +
+                 L", localChanged=" + std::wstring(localChanged ? L"true" : L"false") + L").");
 
     if (attempt >= kMaxMsdtcAttempts) {
         logger.Error(L"MSDTC reset reached maximum retries (" + std::to_wstring(kMaxMsdtcAttempts) +

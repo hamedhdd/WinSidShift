@@ -21,9 +21,15 @@ public:
     static std::wstring GenerateGuidString(bool withBraces);
 
     // Invoked by the boot-triggered SYSTEM task (`sidshift64.exe /MSDTCRESET`).
-    // Runs msdtc -uninstall and msdtc -install, checks exit codes, logs results,
-    // and deletes \WinSidShift_ResetMSDTC ONLY if msdtc -install succeeds.
+    // Snapshots CID / CID.Local subkeys before -uninstall, runs -uninstall and -install,
+    // and deletes \WinSidShift_ResetMSDTC ONLY if MSDTC is present with completely new CIDs.
     static ExitCode ExecuteMsdtcBootReset(ILogger& logger);
+
+    // Pure helper (unit-testable): returns true iff afterCids is non-empty and
+    // shares zero entries (case-insensitive) with beforeCids.
+    static bool DidMsdtcCidsChange(
+        const std::vector<std::wstring>& beforeCids,
+        const std::vector<std::wstring>& afterCids);
 };
 
 } // namespace winsidshift

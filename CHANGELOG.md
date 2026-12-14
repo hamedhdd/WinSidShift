@@ -3,6 +3,11 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.4] - 2026-12-14
+
+### Fixed
+- **Before-and-After MSDTC CID Verification**: `ExecuteMsdtcBootReset` now snapshots `HKLM\SOFTWARE\Classes\CID` and `HKLM\SOFTWARE\Classes\CID.Local` subkey GUIDs before `msdtc -uninstall`, and only marks the reset succeeded if `MSDTC` is present and the post-`-install` GUID lists are non-empty and share zero entries (case-insensitive) with the pre-reset lists. Added unit tests for `IdentifiersMutator::DidMsdtcCidsChange`.
+
 ## [0.4.3] - 2026-12-14
 
 ### Fixed

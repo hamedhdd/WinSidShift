@@ -570,6 +570,19 @@ void TestGenerateGuidString() {
     std::wstring strippedBraced = braced.substr(1, braced.size() - 2);
     UUID parsedBraced{};
     EXPECT_TRUE(::UuidFromStringW(reinterpret_cast<RPC_WSTR>(const_cast<wchar_t*>(strippedBraced.c_str())), &parsedBraced) == RPC_S_OK);
+
+    // Test MSDTC CID before/after comparison logic
+    const std::vector<std::wstring> oldCids = { L"aaaa-1111", L"bbbb-2222" };
+    const std::vector<std::wstring> sameCids = { L"AAAA-1111", L"BBBB-2222" };
+    const std::vector<std::wstring> partialOverlap = { L"cccc-3333", L"BBBB-2222" };
+    const std::vector<std::wstring> freshCids = { L"cccc-3333", L"dddd-4444" };
+    const std::vector<std::wstring> emptyCids = {};
+
+    EXPECT_TRUE(!IdentifiersMutator::DidMsdtcCidsChange(oldCids, sameCids));
+    EXPECT_TRUE(!IdentifiersMutator::DidMsdtcCidsChange(oldCids, partialOverlap));
+    EXPECT_TRUE(!IdentifiersMutator::DidMsdtcCidsChange(oldCids, emptyCids));
+    EXPECT_TRUE(IdentifiersMutator::DidMsdtcCidsChange(oldCids, freshCids));
+    EXPECT_TRUE(IdentifiersMutator::DidMsdtcCidsChange(emptyCids, freshCids));
 }
 
 } // namespace
