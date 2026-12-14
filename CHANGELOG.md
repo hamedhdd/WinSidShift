@@ -3,6 +3,19 @@
 All notable changes to **WinSidShift** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-14
+
+### Changed
+- **Boot-Triggered `SYSTEM` MSDTC Reset (Medium)**: Replaced `HKLM\...\RunOnce` (which only ran at interactive admin logon and opened a console window) with a native Task Scheduler 2.0 (`ITaskService`) `TASK_TRIGGER_BOOT` scheduled task (`\WinSidShift_ResetMSDTC`) running invisibly as `NT AUTHORITY\SYSTEM` in Session 0 with 3 direct `IExecAction`s (`msdtc.exe -uninstall`, `msdtc.exe -install`, and self-deletion via `schtasks.exe /Delete`). `/REVERT` automatically deletes any pending `\WinSidShift_ResetMSDTC` task if it has not yet run.
+
+### Security
+- **Service-Only `%SystemRoot%\Logs` Output & Strict Principal Allowlist (Low / CWE-59)**:
+  - The `LocalSystem` background service now writes exclusively to `%SystemRoot%\Logs\WinSidShift.log` and never opens user-supplied `/LOG=` paths as `SYSTEM`.
+  - Hardened `LogPathSecurity::IsAdminOnlyLogDestination` from a low-privilege denylist to a strict allowlist (`SYSTEM`, `Administrators`, `TrustedInstaller`), ignoring `INHERIT_ONLY_ACE` entries and verifying permissions across every ancestor directory up to the volume root.
+
+### Fixed
+- Corrected stale `%SystemRoot%\Temp` comment in `src/main.cpp` to `%SystemRoot%\Logs`.
+
 ## [0.3.0] - 2026-12-14
 
 ### Fixed

@@ -23,7 +23,8 @@ bool IsTrustedInstallerSid(PSID sid) {
     return ::EqualSid(sid, tiSid) != FALSE;
 }
 
-bool IsAdminOrSystemSid(PSID sid) {
+// Strict allowlist of principals allowed to own or modify privileged log directories.
+bool IsTrustedPrincipalSid(PSID sid) {
     if (sid == nullptr || !::IsValidSid(sid)) {
         return false;
     }
@@ -32,14 +33,72 @@ bool IsAdminOrSystemSid(PSID sid) {
            IsTrustedInstallerSid(sid);
 }
 
-bool IsLowPrivGroupSid(PSID sid) {
-    if (sid == nullptr || !::IsValidSid(sid)) {
+// Verifies a directory's owner and DACL against the strict principal allowlist.
+// When isVolumeRoot is true, only destructive/rename/ACL rights are disallowed (so default
+// Windows C:\ with Authenticated Users:(AD) still passes while rename/delete is blocked).
+bool IsDirectoryStrictlyTrusted(const std::wstring& dirPath, bool isVolumeRoot) {
+    const DWORD attrs = ::GetFileAttributesW(dirPath.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
         return false;
     }
-    return ::IsWellKnownSid(sid, WinWorldSid) != FALSE ||
-           ::IsWellKnownSid(sid, WinBuiltinUsersSid) != FALSE ||
-           ::IsWellKnownSid(sid, WinAuthenticatedUserSid) != FALSE ||
-           ::IsWellKnownSid(sid, WinInteractiveSid) != FALSE;
+    if (!isVolumeRoot && (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        return false;
+    }
+
+    PSID ownerSid = nullptr;
+    PACL dacl = nullptr;
+    PSECURITY_DESCRIPTOR rawSd = nullptr;
+    if (::GetNamedSecurityInfoW(dirPath.c_str(), SE_FILE_OBJECT,
+                                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                                &ownerSid, nullptr, &dacl, nullptr, &rawSd) != ERROR_SUCCESS ||
+        rawSd == nullptr) {
+        return false;
+    }
+    UniqueLocalMem<void> sdGuard(rawSd);
+
+    if (!IsTrustedPrincipalSid(ownerSid)) {
+        return false;
+    }
+    if (dacl == nullptr || !::IsValidAcl(dacl)) {
+        return false; // Null DACL grants Everyone full access
+    }
+
+    ACL_SIZE_INFORMATION aclInfo{};
+    if (!::GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation)) {
+        return false;
+    }
+
+    constexpr ACCESS_MASK kFullWriteBits =
+        FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY |
+        DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+    constexpr ACCESS_MASK kRootDestructiveBits =
+        DELETE | FILE_DELETE_CHILD | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
+
+    const ACCESS_MASK forbiddenMask = isVolumeRoot ? kRootDestructiveBits : kFullWriteBits;
+
+    for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
+        LPVOID rawAce = nullptr;
+        if (!::GetAce(dacl, i, &rawAce) || rawAce == nullptr) {
+            return false;
+        }
+        const auto* header = static_cast<const ACE_HEADER*>(rawAce);
+
+        // Inherit-only ACEs (e.g., CREATOR OWNER:(OI)(CI)(IO)(F)) do not grant access
+        // to the directory object itself.
+        if ((header->AceFlags & INHERIT_ONLY_ACE) != 0) {
+            continue;
+        }
+
+        if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
+            const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
+            PSID aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart));
+            if ((ace->Mask & forbiddenMask) != 0 && !IsTrustedPrincipalSid(aceSid)) {
+                return false;
+            }
+        }
+    }
+
+    return true;
 }
 
 } // namespace
@@ -53,7 +112,6 @@ bool LogPathSecurity::IsAbsoluteLocalPath(const std::wstring& path) {
     if (!validDrive || path[1] != L':' || path[2] != L'\\') {
         return false;
     }
-    // Reject UNC/device prefixes or parent-directory traversal segments
     if (path.find(L"..") != std::wstring::npos) {
         return false;
     }
@@ -63,7 +121,7 @@ bool LogPathSecurity::IsAbsoluteLocalPath(const std::wstring& path) {
 bool LogPathSecurity::IsReparsePoint(const std::wstring& path) {
     const DWORD attrs = ::GetFileAttributesW(path.c_str());
     if (attrs == INVALID_FILE_ATTRIBUTES) {
-        return false; // Does not exist yet
+        return false;
     }
     return (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
 }
@@ -83,60 +141,22 @@ bool LogPathSecurity::IsAdminOnlyLogDestination(const std::wstring& filePath) {
         return false;
     }
 
-    // Walk every ancestor component to ensure no directory symlink/junction in the chain
+    // Verify the direct parent AND every ancestor directory all the way up to the volume root
+    // so no untrusted principal can rename an ancestor and substitute a junction.
     fs::path walk = parent;
-    while (!walk.empty() && walk != walk.root_path()) {
-        if (IsReparsePoint(walk.wstring())) {
+    for (;;) {
+        const bool isRoot = (walk == walk.root_path());
+        if (!IsDirectoryStrictlyTrusted(walk.wstring(), isRoot)) {
             return false;
         }
-        walk = walk.parent_path();
-    }
-
-    const DWORD parentAttrs = ::GetFileAttributesW(parent.c_str());
-    if (parentAttrs == INVALID_FILE_ATTRIBUTES || (parentAttrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
-        return false;
-    }
-
-    PSID ownerSid = nullptr;
-    PACL dacl = nullptr;
-    PSECURITY_DESCRIPTOR rawSd = nullptr;
-    if (::GetNamedSecurityInfoW(parent.c_str(), SE_FILE_OBJECT,
-                                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                                &ownerSid, nullptr, &dacl, nullptr, &rawSd) != ERROR_SUCCESS ||
-        rawSd == nullptr) {
-        return false;
-    }
-    UniqueLocalMem<void> sdGuard(rawSd);
-
-    if (!IsAdminOrSystemSid(ownerSid)) {
-        return false;
-    }
-    if (dacl == nullptr || !::IsValidAcl(dacl)) {
-        return false; // Null DACL grants Everyone full access
-    }
-
-    ACL_SIZE_INFORMATION aclInfo{};
-    if (!::GetAclInformation(dacl, &aclInfo, sizeof(aclInfo), AclSizeInformation)) {
-        return false;
-    }
-
-    constexpr ACCESS_MASK kDangerousWriteBits =
-        FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY |
-        WRITE_DAC | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL;
-
-    for (DWORD i = 0; i < aclInfo.AceCount; ++i) {
-        LPVOID rawAce = nullptr;
-        if (!::GetAce(dacl, i, &rawAce) || rawAce == nullptr) {
-            return false;
+        if (isRoot) {
+            break;
         }
-        const auto* header = static_cast<const ACE_HEADER*>(rawAce);
-        if (header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
-            const auto* ace = static_cast<const ACCESS_ALLOWED_ACE*>(rawAce);
-            PSID aceSid = reinterpret_cast<PSID>(const_cast<DWORD*>(&ace->SidStart));
-            if (IsLowPrivGroupSid(aceSid) && (ace->Mask & kDangerousWriteBits) != 0) {
-                return false;
-            }
+        const fs::path next = walk.parent_path();
+        if (next.empty() || next == walk) {
+            break;
         }
+        walk = next;
     }
 
     return true;

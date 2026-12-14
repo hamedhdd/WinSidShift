@@ -368,7 +368,7 @@ std::optional<std::wstring> CliParser::LookupNameInMapFile(
 
 std::wstring CliParser::GetHelpText() {
     return
-        L"WinSidShift 0.3.0 (x64) - Windows Machine SID & Identity Changer\n"
+        L"WinSidShift 0.4.0 (x64) - Windows Machine SID & Identity Changer\n"
         L"Usage: sidshift64 [options]\n\n"
         L"Main options:\n"
         L"  /COMPNAME=<name>      New computer name ('?' = random hex, '*' = MAC hex)\n"
@@ -381,7 +381,7 @@ std::wstring CliParser::GetHelpText() {
         L"  /D=<letters>          Drives to process (e.g., /D=CDE; default: all local)\n"
         L"  /NS                   Do not change SID; only set computer name/description\n"
         L"  /DRYRUN               Audit/simulate all changes without modifying the system\n"
-        L"  /LOG=<path>           Write detailed operation log to file\n\n"
+        L"  /LOG=<path>           Write interactive/dry-run log to file (service logs to %SystemRoot%\\Logs\\WinSidShift.log)\n\n"
         L"Identifier switches:\n"
         L"  /NMG                  Do not reset MachineGuid\n"
         L"  /NMID                 Do not reset SQM MachineId\n"

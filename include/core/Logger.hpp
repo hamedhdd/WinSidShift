@@ -8,19 +8,24 @@
 
 namespace winsidshift {
 
-// Validates paths written by LocalSystem to prevent CWE-59 symlink redirection
-// and arbitrary file overwrite via standard-user-writable directories.
+// Validates paths written by privileged contexts to prevent CWE-59 symlink redirection
+// and parent-directory rename attacks.
 class LogPathSecurity {
 public:
     // Checks that path is an absolute local drive path (X:\...) without '..' segments.
     static bool IsAbsoluteLocalPath(const std::wstring& path);
 
-    // Checks that path is absolute, neither the file nor its parent directory is a
-    // reparse point, and the parent directory is owned by SYSTEM/Administrators with
-    // no write ACEs granted to Everyone, Users, or Authenticated Users.
+    // Checks that:
+    //  1. filePath is an absolute local drive path without '..'
+    //  2. Neither filePath nor any ancestor directory is a reparse point
+    //  3. The direct parent and every non-root ancestor directory are owned by
+    //     SYSTEM / Administrators / TrustedInstaller, and grant write/delete/ACL
+    //     permissions ONLY to those three trusted principals (strict allowlist,
+    //     ignoring INHERIT_ONLY_ACE entries)
+    //  4. The volume root grants no delete/rename/ACL rights to untrusted principals.
     static bool IsAdminOnlyLogDestination(const std::wstring& filePath);
 
-    // Safely opens/appends a file refusing symlinks (FILE_FLAG_OPEN_REPARSE_POINT check).
+    // Returns true if path exists and has FILE_ATTRIBUTE_REPARSE_POINT.
     static bool IsReparsePoint(const std::wstring& path);
 };
 

@@ -55,35 +55,14 @@ int wmain(int argc, wchar_t* argv[]) {
     }
 
     // Service worker mode: launched by Windows Service Control Manager as LocalSystem.
-    // Always write the service log to %SystemRoot%\Temp\WinSidShift.log first to prevent
-    // CWE-59 symlink redirection; only mirror to a user-specified /LOG= path if its
-    // parent directory is verified admin/SYSTEM-only and free of reparse points.
+    // Always writes exclusively to %SystemRoot%\Logs\WinSidShift.log (admin/SYSTEM-only
+    // directory) and never opens user-supplied /LOG= paths as SYSTEM, eliminating CWE-59
+    // symlink/parent-rename redirection entirely by design.
     if (parsed.config.mode == ActionMode::ServiceWorker) {
         return TempServiceHost::RunServiceDispatcher([&]() -> ExitCode {
+            const std::wstring svcLogPath = GetDefaultServiceLogPath();
+            ConsoleFileLogger logger(svcLogPath, false);
             RegistryStateStore stateStore;
-            const std::wstring defaultSvcLog = GetDefaultServiceLogPath();
-            std::wstring requestedLog;
-            if (auto saved = stateStore.Load(); saved.has_value() &&
-                saved->hasPendingConfig && !saved->pendingConfig.logFilePath.empty()) {
-                requestedLog = saved->pendingConfig.logFilePath;
-            }
-
-            std::wstring activeLog = defaultSvcLog;
-            bool rejectedRequestedLog = false;
-            if (!requestedLog.empty()) {
-                if (LogPathSecurity::IsAdminOnlyLogDestination(requestedLog)) {
-                    activeLog = requestedLog;
-                } else {
-                    rejectedRequestedLog = true;
-                }
-            }
-
-            ConsoleFileLogger logger(activeLog, false);
-            if (rejectedRequestedLog) {
-                logger.Warn(L"Requested /LOG path '" + requestedLog +
-                            L"' is not in an admin-only non-symlink directory; logging to " + defaultSvcLog + L" instead.");
-            }
-
             TempServiceHost serviceHost;
             LogonBanner logonBanner;
             Orchestrator orchestrator(logger, stateStore, serviceHost, logonBanner);
@@ -93,6 +72,9 @@ int wmain(int argc, wchar_t* argv[]) {
 
     // Interactive CLI mode
     ConsoleFileLogger logger(parsed.config.logFilePath, true);
+    if (!parsed.config.logFilePath.empty() && !parsed.config.dryRun) {
+        logger.Info(L"Note: Background LocalSystem service logs are written to " + GetDefaultServiceLogPath());
+    }
     RegistryStateStore stateStore;
     TempServiceHost serviceHost;
     LogonBanner logonBanner;

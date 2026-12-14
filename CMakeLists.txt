@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(WinSidShift VERSION 0.3.0 LANGUAGES CXX)
+project(WinSidShift VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -75,6 +75,7 @@ target_link_libraries(winsidshift_core PUBLIC
     oleaut32
     rpcrt4
     shlwapi
+    taskschd
     wbemuuid
     wtsapi32
 )
