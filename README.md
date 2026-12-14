@@ -30,6 +30,7 @@ A standalone native C++20 (Win32) Windows Machine SID and post-clone identity ch
   - Installs a quoted temporary service (`WinSidShiftSvc`), activates the logon-screen warning banner (`LegalNoticeCaption` / `LegalNoticeText`), logs off interactive sessions, runs mutations as `NT AUTHORITY\SYSTEM`, restores the banner, removes the service, and triggers `/R` (reboot) or `/S` (shutdown).
 - **Recovery & Audit**:
   - Persists state under `HKLM\SOFTWARE\WinSidShift` enabling `/REVERT`, `/REPEAT`, `/CLEARMSG`, `/RMT`, and `/RMTNOW`.
+  - **Collision Backups (`.WinSidShift-bak`)**: When a SID-named registry key collides with an existing target key during rename, WinSidShift moves the pre-existing key aside to `<name>.WinSidShift-bak` rather than deleting it. Any `.WinSidShift-bak` keys left under `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList` may appear as *"Account Unknown"* in *System Properties → User Profiles* and can be safely deleted once you confirm your user profiles are working properly.
   - `/DRYRUN` executes a strictly read-only simulation in-process without modifying system state (unloaded offline user hives `NTUSER.DAT`/`UsrClass.dat` are listed rather than mounted, and any SYSTEM-only hives/files are reported as unreadable).
 
 ---
